@@ -278,6 +278,16 @@ export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpen
             )}
           </div>
 
+          {os.tecnico_nome && (
+            <div className="card-detail-row">
+              <i className="fa-solid fa-user-gear" style={{ color: '#38bdf8' }}></i>
+              <span>
+                {currentTab === 'em_atendimento' ? 'Em atendimento por:' : 'Técnico:'}{' '}
+                <strong style={{ color: '#fff' }}>{os.tecnico_nome}</strong>
+              </span>
+            </div>
+          )}
+
           {os.solicitante_nome && (
             <div className="card-detail-row">
               <i className="fa-solid fa-user"></i>

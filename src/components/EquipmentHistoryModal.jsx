@@ -129,6 +129,16 @@ export function EquipmentHistoryModal({ equipamentoId, equipamentoLabel, numeroS
                     <strong style={{ color: '#60a5fa' }}>Problema:</strong> {osItem.descricao_problema || 'Não informado'}
                   </div>
 
+                  {osItem.tecnico_nome && (
+                    <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <i className="fa-solid fa-user-gear" style={{ color: '#38bdf8' }}></i>
+                      <span>
+                        {isConcluido ? 'Finalizado por:' : 'Técnico:'}{' '}
+                        <strong style={{ color: '#f8fafc' }}>{osItem.tecnico_nome}</strong>
+                      </span>
+                    </div>
+                  )}
+
                   {(laudoPrincipal || pecas.length > 0 || contadores || validSignatureSrc) && (
                     <div style={{ fontSize: '0.82rem', background: 'rgba(16, 185, 129, 0.08)', padding: '8px 10px', borderRadius: '8px', marginTop: '6px' }}>
                       <strong style={{ color: '#34d399', fontSize: '0.72rem', display: 'block', textTransform: 'uppercase', marginBottom: '3px' }}>

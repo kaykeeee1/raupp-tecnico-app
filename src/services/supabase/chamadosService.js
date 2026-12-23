@@ -10,6 +10,39 @@ const VALID_OS_COLUMNS = [
   'checklist_atendimento'
 ];
 
+const buildProfilesMap = (profilesRows = []) => {
+  const map = {};
+  (profilesRows || []).forEach(p => {
+    const id = p.id_profiles ?? p.id;
+    if (id) {
+      map[String(id)] = {
+        id: String(id),
+        nome: (p.nome_completo || p.usuario || '').trim(),
+        usuario: (p.usuario || '').trim(),
+        role: p.role || ''
+      };
+    }
+  });
+  return map;
+};
+
+const resolveTecnicoInfo = (os, profilesMap = {}) => {
+  const techId = os?.tecnico_designado_id ? String(os.tecnico_designado_id) : '';
+  if (techId && profilesMap[techId]) {
+    return profilesMap[techId];
+  }
+  const fallbackName = String(os?.checklist_atendimento?.tecnico_finalizacao_nome || '').trim();
+  if (fallbackName) {
+    return {
+      id: techId || null,
+      nome: fallbackName,
+      usuario: fallbackName,
+      role: ''
+    };
+  }
+  return null;
+};
+
 export const apiFetchChamados = async (existingParceiros = null) => {
   await ensureAuthSession();
 
@@ -17,7 +50,8 @@ export const apiFetchChamados = async (existingParceiros = null) => {
     supabase.from('os_chamados').select('*'),
     supabase.from('equipamentos').select('*'),
     supabase.from('equipamentos_marcas').select('*'),
-    supabase.from('equipamentos_modelos').select('*')
+    supabase.from('equipamentos_modelos').select('*'),
+    supabase.from('profiles').select('id_profiles, nome_completo, usuario, role')
   ];
 
   const needParceirosFetch = !Array.isArray(existingParceiros);
@@ -27,7 +61,7 @@ export const apiFetchChamados = async (existingParceiros = null) => {
   }
 
   const results = await Promise.all(queries);
-  const [osRes, eqRes, marcasRes, modelosRes, parcRes, locRes] = results;
+  const [osRes, eqRes, marcasRes, modelosRes, profilesRes, parcRes, locRes] = results;
 
   if (osRes.error) {
     throw new Error(osRes.error.message || 'Erro ao carregar ordens de serviço no Supabase.');
@@ -35,8 +69,11 @@ export const apiFetchChamados = async (existingParceiros = null) => {
   if (eqRes.error) console.warn('Aviso ao carregar equipamentos:', eqRes.error.message);
   if (marcasRes.error) console.warn('Aviso ao carregar marcas:', marcasRes.error.message);
   if (modelosRes.error) console.warn('Aviso ao carregar modelos:', modelosRes.error.message);
+  if (profilesRes?.error) console.warn('Aviso ao carregar perfis de técnicos:', profilesRes.error.message);
   if (needParceirosFetch && parcRes?.error) console.warn('Aviso ao carregar parceiros:', parcRes.error.message);
   if (needParceirosFetch && locRes?.error) console.warn('Aviso ao carregar localizações:', locRes.error.message);
+
+  const profilesMap = buildProfilesMap(profilesRes?.data || []);
 
   const marcasMap = {};
   (marcasRes.data || []).forEach(m => {
@@ -109,12 +146,15 @@ export const apiFetchChamados = async (existingParceiros = null) => {
       const eSerial = os.os_equipamento_serie ? String(os.os_equipamento_serie).trim().toUpperCase() : '';
 
       const matchedEq = (eId != null ? eqMapById[String(eId)] : null) || (eSerial ? eqMapBySerial[eSerial] : null);
+      const tecnicoInfo = resolveTecnicoInfo(os, profilesMap);
 
       return {
         ...os,
         parceiro: os.parceiro || (pId != null ? parceirosMap[String(pId)] : null),
         parceiro_localizacao: os.parceiro_localizacao || (lId != null ? locsMap[String(lId)] : null),
-        equipamento: enrichEquipamento(os.equipamento) || matchedEq
+        equipamento: enrichEquipamento(os.equipamento) || matchedEq,
+        tecnico_responsavel: tecnicoInfo,
+        tecnico_nome: tecnicoInfo?.nome || ''
       };
     })
     .sort((a, b) => {
@@ -138,15 +178,29 @@ export const apiFetchHistoricoEquipamento = async (equipamentoId) => {
 
   try {
     await ensureAuthSession();
-    const { data, error } = await supabase
-      .from('os_chamados')
-      .select('*, parceiro:parceiros!parceiros_id(*), parceiro_localizacao:parceiros_localizacao!parceiros_localizacao_id(*), equipamento:equipamentos!equipamentos_id(*)')
-      .eq('equipamentos_id', equipamentoId)
-      .order('data_abertura', { ascending: false })
-      .limit(10);
+    const [profilesRes, joinedRes] = await Promise.all([
+      supabase.from('profiles').select('id_profiles, nome_completo, usuario, role'),
+      supabase
+        .from('os_chamados')
+        .select('*, parceiro:parceiros!parceiros_id(*), parceiro_localizacao:parceiros_localizacao!parceiros_localizacao_id(*), equipamento:equipamentos!equipamentos_id(*)')
+        .eq('equipamentos_id', equipamentoId)
+        .order('data_abertura', { ascending: false })
+        .limit(10)
+    ]);
 
-    if (!error && Array.isArray(data)) {
-      return sortByDateDesc(data);
+    const profilesMap = buildProfilesMap(profilesRes?.data || []);
+    const attachTecnico = (rows = []) =>
+      rows.map(row => {
+        const tecnicoInfo = resolveTecnicoInfo(row, profilesMap);
+        return {
+          ...row,
+          tecnico_responsavel: tecnicoInfo,
+          tecnico_nome: tecnicoInfo?.nome || ''
+        };
+      });
+
+    if (!joinedRes.error && Array.isArray(joinedRes.data)) {
+      return attachTecnico(sortByDateDesc(joinedRes.data));
     }
 
     const { data: plainData, error: plainError } = await supabase
@@ -157,7 +211,7 @@ export const apiFetchHistoricoEquipamento = async (equipamentoId) => {
       .limit(10);
 
     if (!plainError && Array.isArray(plainData)) {
-      return sortByDateDesc(plainData);
+      return attachTecnico(sortByDateDesc(plainData));
     }
 
     const { data: unorderedData, error: unorderedError } = await supabase
@@ -171,7 +225,7 @@ export const apiFetchHistoricoEquipamento = async (equipamentoId) => {
       return [];
     }
 
-    return sortByDateDesc(unorderedData || []).slice(0, 10);
+    return attachTecnico(sortByDateDesc(unorderedData || []).slice(0, 10));
   } catch (err) {
     console.warn('Erro ao buscar histórico do equipamento:', err);
     return [];
@@ -182,7 +236,7 @@ export const apiAtualizarStatusChamado = async (id, payload) => {
   if (!id) {
     throw new Error('Identificador da Ordem de Serviço inválido.');
   }
-  await ensureAuthSession();
+  const session = await ensureAuthSession();
 
   const cleanPayload = {};
   for (const k of Object.keys(payload)) {
@@ -192,6 +246,15 @@ export const apiAtualizarStatusChamado = async (id, payload) => {
   }
 
   cleanPayload.updated_at = cleanPayload.updated_at || new Date().toISOString();
+
+  // Registra automaticamente o técnico autenticado ao iniciar ou concluir o chamado
+  if (
+    (payload.status_chamado === 'concluido' || payload.status_chamado === 'em_atendimento') &&
+    !cleanPayload.tecnico_designado_id &&
+    session?.user?.id
+  ) {
+    cleanPayload.tecnico_designado_id = session.user.id;
+  }
 
   if (payload.status_chamado === 'concluido' && !cleanPayload.data_fechamento) {
     cleanPayload.data_fechamento = new Date().toISOString();

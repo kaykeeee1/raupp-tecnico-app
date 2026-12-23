@@ -8,8 +8,17 @@ import {
   formatChecklistForLaudo
 } from '../domain/chamados/checklistTemplate';
 import { OsChecklistSection } from './OsChecklistSection';
+import { EquipmentSwapSection } from './EquipmentSwapSection';
+import { apiFetchEquipamentosDisponiveis } from '../services/supabase/equipamentosService';
+import { apiFetchWhatsappTemplate } from '../services/supabase/whatsappService';
+import {
+  DEFAULT_OS_STATUS_TEMPLATE,
+  resolveOsWhatsappTarget,
+  renderOsStatusMessage,
+  sanitizePhoneDigits
+} from '../domain/whatsapp/osSummaryBuilder';
 
-export function SignatureModal({ os, onClose, onSubmit, showToast }) {
+export function SignatureModal({ os, tecnicoNome = '', onClose, onSubmit, showToast }) {
   const canvasRef = useRef(null);
   const hasSignatureRef = useRef(false);
   const [laudo, setLaudo] = useState('');
@@ -29,6 +38,106 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
   // Estado do Checklist Técnico (7 categorias, 20 itens + observações)
   const [checklistData, setChecklistData] = useState(() => createInitialChecklistData());
   const [expandedCategories, setExpandedCategories] = useState({ 0: true });
+
+  // Estado do Comprovante Automático no WhatsApp (marcado por padrão)
+  const initialWhatsappTarget = useMemo(() => resolveOsWhatsappTarget(os), [os]);
+  const [enviarWhatsapp, setEnviarWhatsapp] = useState(true);
+  const [whatsappPhone, setWhatsappPhone] = useState(() => initialWhatsappTarget.rawPhone);
+  const [whatsappTemplateContent, setWhatsappTemplateContent] = useState(DEFAULT_OS_STATUS_TEMPLATE);
+  const [showWhatsappPreview, setShowWhatsappPreview] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    async function loadTemplate() {
+      const tpl = await apiFetchWhatsappTemplate('os_status');
+      if (active && tpl?.conteudo) {
+        setWhatsappTemplateContent(tpl.conteudo);
+      }
+    }
+    loadTemplate();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Estado de Troca de Equipamento
+  const [houveTrocaEquipamento, setHouveTrocaEquipamento] = useState(false);
+  const [availableEquipments, setAvailableEquipments] = useState([]);
+  const [loadingEquipments, setLoadingEquipments] = useState(false);
+  const [equipmentsLoaded, setEquipmentsLoaded] = useState(false);
+  const [swapData, setSwapData] = useState({
+    novoEquipamentoId: '',
+    destinoAntigo: 'Em Manutenção',
+    tipoTroca: 'definitiva',
+    contadorRetirada: '',
+    contadorInstalacao: '',
+    enderecoIp: '',
+    setor: ''
+  });
+
+  const handleToggleTroca = async (nextEnabled) => {
+    setHouveTrocaEquipamento(nextEnabled);
+    if (!nextEnabled || equipmentsLoaded || loadingEquipments) return;
+
+    try {
+      setLoadingEquipments(true);
+      const list = await apiFetchEquipamentosDisponiveis();
+      setAvailableEquipments(list);
+      setEquipmentsLoaded(true);
+    } catch (err) {
+      console.warn('Erro ao carregar equipamentos disponíveis:', err);
+      if (showToast) {
+        showToast(err.message || 'Não foi possível carregar equipamentos disponíveis.', 'warning');
+      }
+    } finally {
+      setLoadingEquipments(false);
+    }
+  };
+
+  const selectedSwapEquip = useMemo(
+    () => availableEquipments.find((eq) => String(eq.id) === String(swapData.novoEquipamentoId)) || null,
+    [availableEquipments, swapData.novoEquipamentoId]
+  );
+
+  const swapSummaryForPreview = useMemo(() => {
+    if (!houveTrocaEquipamento || !selectedSwapEquip) return null;
+    return {
+      equipamentoNovoNome: selectedSwapEquip.fullLabel,
+      destinoAntigo: swapData.destinoAntigo,
+      tipoTroca: swapData.tipoTroca,
+      contadorRetirada: swapData.contadorRetirada !== '' ? swapData.contadorRetirada : contadorPb,
+      contadorInstalacao: swapData.contadorInstalacao,
+      enderecoIp: swapData.enderecoIp.trim(),
+      setor: swapData.setor.trim()
+    };
+  }, [houveTrocaEquipamento, selectedSwapEquip, swapData, contadorPb]);
+
+  const whatsappPreviewMessage = useMemo(() => {
+    if (!showWhatsappPreview) return '';
+    return renderOsStatusMessage({
+      templateContent: whatsappTemplateContent,
+      os,
+      laudoPrincipal: laudo.trim() || '(Laudo técnico será inserido aqui)',
+      pecasUtilizadas,
+      contadorPb: contadorPb !== '' ? contadorPb : undefined,
+      contadorCor: contadorCor !== '' ? contadorCor : undefined,
+      checklistData,
+      trocaEquipamento: swapSummaryForPreview,
+      hasSignature: true,
+      tecnicoNome
+    });
+  }, [
+    showWhatsappPreview,
+    whatsappTemplateContent,
+    os,
+    laudo,
+    pecasUtilizadas,
+    contadorPb,
+    contadorCor,
+    checklistData,
+    swapSummaryForPreview,
+    tecnicoNome
+  ]);
 
   const handleToggleCategory = (catIdx) => {
     setExpandedCategories(prev => ({ ...prev, [catIdx]: !prev[catIdx] }));
@@ -309,15 +418,75 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
       return;
     }
 
+    if (enviarWhatsapp && sanitizePhoneDigits(whatsappPhone).length < 8) {
+      showToast('Informe um WhatsApp válido do cliente ou desmarque o envio do resumo.', 'warning');
+      return;
+    }
+
+    if (houveTrocaEquipamento && !selectedSwapEquip) {
+      showToast('Selecione a impressora substituta disponível ou desmarque a opção de troca.', 'warning');
+      return;
+    }
+
     const canvas = canvasRef.current;
     const signatureBase64 = canvas.toDataURL('image/png');
 
     try {
       setLoading(true);
 
+      const rawPb = contadorPb !== '' ? parseInt(contadorPb, 10) : undefined;
+      const rawCor = contadorCor !== '' ? parseInt(contadorCor, 10) : undefined;
+      if ((rawPb !== undefined && (isNaN(rawPb) || rawPb < 0)) || (rawCor !== undefined && (isNaN(rawCor) || rawCor < 0))) {
+        showToast('Os contadores devem ser números inteiros maiores ou iguais a zero.', 'warning');
+        setLoading(false);
+        return;
+      }
+
+      const rawContRet = swapData.contadorRetirada !== '' ? parseInt(swapData.contadorRetirada, 10) : rawPb;
+      const rawContInst = swapData.contadorInstalacao !== '' ? parseInt(swapData.contadorInstalacao, 10) : undefined;
+      if (
+        houveTrocaEquipamento &&
+        ((rawContRet !== undefined && (isNaN(rawContRet) || rawContRet < 0)) ||
+          (rawContInst !== undefined && (isNaN(rawContInst) || rawContInst < 0)))
+      ) {
+        showToast('Os contadores da troca de equipamento devem ser números maiores ou iguais a zero.', 'warning');
+        setLoading(false);
+        return;
+      }
+
+      const trocaPayload =
+        houveTrocaEquipamento && selectedSwapEquip
+          ? {
+              enabled: true,
+              equipamentoNovo: selectedSwapEquip,
+              equipamentoNovoNome: selectedSwapEquip.fullLabel,
+              destinoAntigo: swapData.destinoAntigo,
+              tipoTroca: swapData.tipoTroca,
+              contadorRetirada: rawContRet ?? 0,
+              contadorInstalacao: rawContInst ?? 0,
+              enderecoIp: swapData.enderecoIp.trim(),
+              setor: swapData.setor.trim()
+            }
+          : null;
+
       const checklistPayload = {
         checklist: checklistData.checklist,
-        observacoes: (checklistData.observacoes || '').trim()
+        observacoes: (checklistData.observacoes || '').trim(),
+        ...(tecnicoNome ? { tecnico_finalizacao_nome: tecnicoNome } : {}),
+        ...(trocaPayload
+          ? {
+              troca_equipamento: {
+                equipamento_novo_id: trocaPayload.equipamentoNovo.id,
+                equipamento_novo_nome: trocaPayload.equipamentoNovoNome,
+                destino_antigo: trocaPayload.destinoAntigo,
+                tipo_troca: trocaPayload.tipoTroca,
+                contador_retirada: trocaPayload.contadorRetirada,
+                contador_instalacao: trocaPayload.contadorInstalacao,
+                endereco_ip: trocaPayload.enderecoIp || null,
+                setor: trocaPayload.setor || null
+              }
+            }
+          : {})
       };
 
       const checklistSummaryText = formatChecklistForLaudo(checklistPayload);
@@ -328,13 +497,19 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
           pecasUtilizadas.map(p => `- ${p.qtdUtilizada}x ${p.nome} [${p.codigo}]`).join('\n');
       }
 
-      const rawPb = contadorPb !== '' ? parseInt(contadorPb, 10) : undefined;
-      const rawCor = contadorCor !== '' ? parseInt(contadorCor, 10) : undefined;
-      if ((rawPb !== undefined && (isNaN(rawPb) || rawPb < 0)) || (rawCor !== undefined && (isNaN(rawCor) || rawCor < 0))) {
-        showToast('Os contadores devem ser números inteiros maiores ou iguais a zero.', 'warning');
-        setLoading(false);
-        return;
+      let resumoTrocaText = '';
+      if (trocaPayload) {
+        const tipoLabel = trocaPayload.tipoTroca === 'provisoria' ? 'Provisória (Backup)' : 'Definitiva';
+        const linhasTroca = [
+          `Tipo: ${tipoLabel}`,
+          `Retirado: ${printerInfo.fullPrinterName || 'Equipamento da OS'}${printerInfo.numSerie ? ` (Série ${printerInfo.numSerie})` : ''} -> ${trocaPayload.destinoAntigo} (Cont.: ${trocaPayload.contadorRetirada})`,
+          `Instalado: ${trocaPayload.equipamentoNovoNome} (Cont. inicial: ${trocaPayload.contadorInstalacao})`
+        ];
+        if (trocaPayload.setor) linhasTroca.push(`Setor: ${trocaPayload.setor}`);
+        if (trocaPayload.enderecoIp) linhasTroca.push(`IP: ${trocaPayload.enderecoIp}`);
+        resumoTrocaText = `\n--- TROCA DE EQUIPAMENTO ---\n${linhasTroca.join('\n')}`;
       }
+
       const pbVal = rawPb;
       const corVal = rawCor;
       const contadoresParts = [];
@@ -347,9 +522,9 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
       const laudoSanitizado = laudo.trim()
         .replace(/---ASSINATURA---/g, '[ASSINATURA]')
         .replace(/\[Assinatura Digital\]:/g, '[Assinatura Digital]')
-        .replace(/---\s*(PEÇAS UTILIZADAS(?:\s*\([^)]*\))?|CONTADORES|CHECKLIST TÉCNICO)\s*---/gi, '[$1]');
+        .replace(/---\s*(PEÇAS UTILIZADAS(?:\s*\([^)]*\))?|CONTADORES|CHECKLIST TÉCNICO|TROCA DE EQUIPAMENTO)\s*---/gi, '[$1]');
 
-      const laudoCompleto = `${laudoSanitizado}${resumoPecasText}${resumoContadoresText}\n${checklistSummaryText}\n---ASSINATURA---\n${signatureBase64}`;
+      const laudoCompleto = `${laudoSanitizado}${resumoTrocaText}${resumoPecasText}${resumoContadoresText}\n${checklistSummaryText}\n---ASSINATURA---\n${signatureBase64}`;
 
       await onSubmit(
         {
@@ -359,7 +534,19 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
           contador_pb_atendimento: pbVal,
           contador_cor_atendimento: corVal
         },
-        pecasUtilizadas
+        pecasUtilizadas,
+        {
+          enabled: enviarWhatsapp,
+          telefone: whatsappPhone.trim(),
+          laudoPrincipal: laudoSanitizado,
+          contadorPb: pbVal,
+          contadorCor: corVal,
+          checklistData: checklistPayload,
+          trocaEquipamento: trocaPayload,
+          hasSignature: true,
+          cachedTemplateContent: whatsappTemplateContent
+        },
+        trocaPayload
       );
     } catch (err) {
       showToast(err.message || 'Erro ao finalizar chamado.', 'error');
@@ -540,6 +727,17 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
             )}
           </div>
 
+          <EquipmentSwapSection
+            enabled={houveTrocaEquipamento}
+            onToggleEnabled={handleToggleTroca}
+            printerInfo={printerInfo}
+            availableEquipments={availableEquipments}
+            loadingEquipments={loadingEquipments}
+            swapData={swapData}
+            onChangeSwapData={setSwapData}
+            disabled={loading}
+          />
+
           <div className="form-row-responsive">
             <div className="form-group-field">
               <label className="form-label-styled">Contador P&B Atual</label>
@@ -594,6 +792,117 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
               </button>
               <span style={{ fontSize: '0.75rem', color: '#94a3b8', alignSelf: 'center' }}>Desenhe com o dedo acima</span>
             </div>
+          </div>
+
+          {/* Comprovante Automático no WhatsApp */}
+          <div
+            className="form-group-field"
+            style={{
+              background: enviarWhatsapp ? 'rgba(34, 197, 94, 0.08)' : 'rgba(255, 255, 255, 0.03)',
+              border: `1px solid ${enviarWhatsapp ? 'rgba(34, 197, 94, 0.32)' : 'rgba(255, 255, 255, 0.08)'}`,
+              borderRadius: '12px',
+              padding: '12px',
+              marginTop: '14px',
+              transition: 'all 0.2s ease'
+            }}
+          >
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '10px',
+                cursor: 'pointer',
+                userSelect: 'none'
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={enviarWhatsapp}
+                onChange={(e) => setEnviarWhatsapp(e.target.checked)}
+                style={{
+                  width: '18px',
+                  height: '18px',
+                  marginTop: '2px',
+                  accentColor: '#22c55e',
+                  cursor: 'pointer',
+                  flexShrink: 0
+                }}
+              />
+              <div style={{ flex: 1 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.86rem', fontWeight: 700, color: '#f8fafc' }}>
+                  <i className="fa-brands fa-whatsapp" style={{ color: '#25d366', fontSize: '1rem' }}></i>
+                  Enviar resumo da OS no WhatsApp do cliente
+                </div>
+                <div style={{ fontSize: '0.73rem', color: '#94a3b8', marginTop: '3px', lineHeight: 1.35 }}>
+                  Usa o template oficial <strong style={{ color: '#cbd5e1' }}>os_status</strong> (Concluído) com laudo, peças, contadores e confirmação da assinatura.
+                </div>
+              </div>
+            </label>
+
+            {enviarWhatsapp && (
+              <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed rgba(34, 197, 94, 0.25)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <div style={{ flex: '1 1 180px' }}>
+                    <label className="form-label-styled" style={{ fontSize: '0.7rem', marginBottom: '4px' }}>
+                      WhatsApp do Destinatário {initialWhatsappTarget.contatoNome ? `(${initialWhatsappTarget.contatoNome})` : ''}
+                    </label>
+                    <input
+                      type="tel"
+                      className="input-styled"
+                      style={{ fontSize: '0.82rem', padding: '8px 10px' }}
+                      placeholder="Ex: (13) 99728-8661"
+                      value={whatsappPhone}
+                      onChange={(e) => setWhatsappPhone(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowWhatsappPreview(prev => !prev)}
+                    style={{
+                      alignSelf: 'flex-end',
+                      background: 'rgba(34, 197, 94, 0.14)',
+                      border: '1px solid rgba(34, 197, 94, 0.35)',
+                      color: '#4ade80',
+                      padding: '8px 11px',
+                      borderRadius: '10px',
+                      fontSize: '0.74rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      whiteSpace: 'nowrap'
+                    }}
+                  >
+                    <i className={`fa-solid ${showWhatsappPreview ? 'fa-eye-slash' : 'fa-eye'}`} style={{ marginRight: '5px' }}></i>
+                    {showWhatsappPreview ? 'Ocultar prévia' : 'Ver prévia'}
+                  </button>
+                </div>
+
+                {sanitizePhoneDigits(whatsappPhone).length < 8 && (
+                  <div style={{ fontSize: '0.73rem', color: '#fbbf24', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <i className="fa-solid fa-triangle-exclamation"></i>
+                    Nenhum telefone válido encontrado no cadastro. Informe o WhatsApp acima ou desmarque a opção.
+                  </div>
+                )}
+
+                {showWhatsappPreview && (
+                  <div
+                    style={{
+                      background: 'rgba(7, 11, 18, 0.72)',
+                      border: '1px solid rgba(255, 255, 255, 0.08)',
+                      borderRadius: '10px',
+                      padding: '10px 12px',
+                      fontSize: '0.76rem',
+                      color: '#e2e8f0',
+                      whiteSpace: 'pre-wrap',
+                      lineHeight: 1.45,
+                      maxHeight: '170px',
+                      overflowY: 'auto'
+                    }}
+                  >
+                    {whatsappPreviewMessage}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div style={{ display: 'flex', gap: '10px', marginTop: '20px' }}>

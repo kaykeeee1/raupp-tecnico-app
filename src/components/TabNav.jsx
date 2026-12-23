@@ -40,6 +40,24 @@ export function TabNav({ currentTab, onChangeTab, counts }) {
       </button>
 
       <button
+        className={`tab-button ${currentTab === 'remessas' ? 'active' : ''}`}
+        onClick={() => onChangeTab('remessas')}
+      >
+        <i className="fa-solid fa-truck-ramp-box" style={{ color: currentTab === 'remessas' ? '#38bdf8' : '#fbbf24' }}></i>
+        <span>Remessas</span>
+        <span
+          className="tab-count-chip"
+          style={
+            counts.remessasAtivas > 0
+              ? { background: 'rgba(245, 158, 11, 0.24)', color: '#fbbf24' }
+              : undefined
+          }
+        >
+          {counts.remessasAtivas || 0}
+        </span>
+      </button>
+
+      <button
         className={`tab-button ${currentTab === 'maleta' ? 'active' : ''}`}
         onClick={() => onChangeTab('maleta')}
         style={{

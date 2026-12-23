@@ -257,6 +257,158 @@ export const darBaixaPecasOS = async (osId, osNumero, clienteNome, pecasUtilizad
   }
 };
 
+const isEstornoOuEntradaMov = (tipo = '') => {
+  const norm = String(tipo)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return norm.includes('estorno') || norm.includes('devolu') || norm.includes('entrada') || norm.includes('(+)');
+};
+
+const isSaidaMov = (tipo = '') => {
+  const norm = String(tipo)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return norm.includes('saida') || norm.includes('consumo') || norm.includes('(-)');
+};
+
+export const getPecasBaixadasNaOS = async (osId) => {
+  if (!osId) return [];
+  await ensureAuthSession();
+
+  const { data: movs, error } = await supabase
+    .from('produtos_movimentacao')
+    .select('id_movimentacao, produto_id, tipo_movimentacao, quantidade, valor_unitario')
+    .eq('os_chamado_id', osId);
+
+  if (error) {
+    console.warn('Aviso ao consultar peças baixadas da OS:', error.message);
+    return [];
+  }
+
+  if (!Array.isArray(movs) || movs.length === 0) {
+    return [];
+  }
+
+  // Calcula saldo líquido baixado por produto (saídas menos estornos anteriores) para impedir estorno duplicado
+  const saldoPorProduto = {};
+  movs.forEach((m) => {
+    if (!m.produto_id) return;
+    const key = String(m.produto_id);
+    const qtd = Math.max(0, parseInt(m.quantidade, 10) || 0);
+    if (qtd === 0) return;
+
+    if (!saldoPorProduto[key]) {
+      saldoPorProduto[key] = {
+        produtoId: m.produto_id,
+        quantidade: 0,
+        valorUnitario: Number(m.valor_unitario) || 0
+      };
+    }
+
+    if (isEstornoOuEntradaMov(m.tipo_movimentacao)) {
+      saldoPorProduto[key].quantidade -= qtd;
+    } else if (isSaidaMov(m.tipo_movimentacao)) {
+      saldoPorProduto[key].quantidade += qtd;
+    }
+  });
+
+  const pendentes = Object.values(saldoPorProduto).filter((item) => item.quantidade > 0);
+  if (pendentes.length === 0) return [];
+
+  const produtoIds = pendentes.map((item) => item.produtoId);
+  const { data: prodRows } = await supabase
+    .from('produtos')
+    .select('id_produtos, nome_produto, codigo_sku, unidade_medida, qtd_estoque, preco_custo_efetivo, preco_custo, preco_venda')
+    .in('id_produtos', produtoIds);
+
+  const prodMap = {};
+  (prodRows || []).forEach((p) => {
+    if (p.id_produtos) prodMap[String(p.id_produtos)] = p;
+  });
+
+  return pendentes.map((item) => {
+    const prod = prodMap[String(item.produtoId)];
+    return {
+      produtoId: item.produtoId,
+      nome: prod?.nome_produto || 'Peça / Suprimento',
+      codigo: prod?.codigo_sku || String(item.produtoId).substring(0, 8).toUpperCase(),
+      unidade: prod?.unidade_medida || 'unid',
+      quantidade: item.quantidade,
+      precoUnitario:
+        Number(prod?.preco_custo_efetivo ?? prod?.preco_custo ?? prod?.preco_venda ?? item.valorUnitario ?? 0) || 0
+    };
+  });
+};
+
+export const estornarPecasOS = async (osId, osNumero, clienteNome) => {
+  if (!osId) return { estornadas: [], totalUnidades: 0 };
+
+  const userInfo = await getCurrentUserInfo();
+  const pecasReversiveis = await getPecasBaixadasNaOS(osId);
+  if (pecasReversiveis.length === 0) {
+    return { estornadas: [], totalUnidades: 0 };
+  }
+
+  const pecasEstoque = await getEstoqueVolante();
+  const estornadas = [];
+  const falhas = [];
+
+  for (const item of pecasReversiveis) {
+    const idx = pecasEstoque.findIndex((p) => String(p.id) === String(item.produtoId));
+    if (idx === -1) {
+      falhas.push(`${item.nome}: produto não encontrado no estoque`);
+      continue;
+    }
+
+    const peca = pecasEstoque[idx];
+    const qtdEstorno = Math.max(1, parseInt(item.quantidade, 10) || 1);
+    const novaQtd = (peca.quantidade || 0) + qtdEstorno;
+
+    const { error } = await supabase
+      .from('produtos')
+      .update({
+        qtd_estoque: novaQtd,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id_produtos', peca.id);
+
+    if (error) {
+      falhas.push(`${peca.nome}: ${error.message}`);
+      continue;
+    }
+
+    pecasEstoque[idx] = { ...peca, quantidade: novaQtd };
+
+    try {
+      await registrarMovimentacaoKardex({
+        produtoId: peca.id,
+        osChamadoId: osId,
+        tipoMovimentacao: 'Estorno Reabertura OS (+)',
+        quantidade: qtdEstorno,
+        valorUnitario: peca.precoUnitario || item.precoUnitario || 0,
+        observacao: `[App Técnico - ${userInfo.nome}] Estorno por reabertura da OS #${osNumero || 'S/N'} (${clienteNome || 'Cliente'})`
+      });
+    } catch (kardexErr) {
+      falhas.push(`${peca.nome} (Kardex): ${kardexErr.message}`);
+    }
+
+    estornadas.push({
+      produtoId: peca.id,
+      nome: peca.nome,
+      quantidade: qtdEstorno
+    });
+  }
+
+  if (falhas.length > 0) {
+    throw new Error(`OS reaberta, mas houve falha no estorno/Kardex: ${falhas.join('; ')}`);
+  }
+
+  const totalUnidades = estornadas.reduce((acc, item) => acc + item.quantidade, 0);
+  return { estornadas, totalUnidades };
+};
+
 export const getSolicitacoesReposicao = async () => {
   await ensureAuthSession();
   const { data, error } = await supabase

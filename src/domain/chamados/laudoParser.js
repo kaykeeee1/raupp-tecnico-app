@@ -39,7 +39,7 @@ export function parseClosedOsLaudo(rawLaudo = '', medidorAtendimento = null) {
   const assinaturaSrc = isSafeImageSrc(signatureRaw) ? signatureRaw.trim() : null;
 
   // Extrai seções padronizadas geradas no fechamento da OS
-  const sectionRegex = /---\s*(PEÇAS UTILIZADAS(?:\s*\([^)]*\))?|CONTADORES|CHECKLIST TÉCNICO)\s*---/g;
+  const sectionRegex = /---\s*(TROCA DE EQUIPAMENTO|PEÇAS UTILIZADAS(?:\s*\([^)]*\))?|CONTADORES|CHECKLIST TÉCNICO)\s*---/g;
   const matches = [];
   let match;
   while ((match = sectionRegex.exec(text)) !== null) {
@@ -51,6 +51,7 @@ export function parseClosedOsLaudo(rawLaudo = '', medidorAtendimento = null) {
   }
 
   let laudoPrincipal = text;
+  let trocaTexto = '';
   let pecas = [];
   let contadores = '';
   let checklistTexto = '';
@@ -62,7 +63,9 @@ export function parseClosedOsLaudo(rawLaudo = '', medidorAtendimento = null) {
       const nextStart = idx + 1 < matches.length ? matches[idx + 1].index : text.length;
       const body = text.slice(sec.endIndex, nextStart).trim();
 
-      if (sec.type.startsWith('PEÇAS UTILIZADAS')) {
+      if (sec.type === 'TROCA DE EQUIPAMENTO') {
+        trocaTexto = body;
+      } else if (sec.type.startsWith('PEÇAS UTILIZADAS')) {
         pecas = body
           .split('\n')
           .map((line) => line.replace(/^[-•*]\s*/, '').trim())
@@ -81,6 +84,7 @@ export function parseClosedOsLaudo(rawLaudo = '', medidorAtendimento = null) {
 
   return {
     laudoPrincipal,
+    trocaTexto,
     pecas,
     contadores,
     checklistTexto,

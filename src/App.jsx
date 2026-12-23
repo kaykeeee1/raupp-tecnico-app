@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { ToastProvider } from './context/ToastContext';
 import { AuthProvider } from './context/AuthContext';
 import { useAuth } from './hooks/useAuth';
 import { useToast } from './hooks/useToast';
 import { useEstoqueVolante } from './hooks/useEstoqueVolante';
 import { useChamados } from './hooks/useChamados';
+import { useRemessas } from './hooks/useRemessas';
 
 import { Login } from './components/Login';
 import { Header } from './components/Header';
@@ -16,6 +17,14 @@ import { TechMaleta } from './components/TechMaleta';
 import { SignatureModal } from './components/SignatureModal';
 import { EquipmentHistoryModal } from './components/EquipmentHistoryModal';
 import { ClosedOsList } from './components/ClosedOsList';
+import { WhatsappReceiptModal } from './components/WhatsappReceiptModal';
+import { ReturnEquipmentModal } from './components/ReturnEquipmentModal';
+import { AssignEquipmentModal } from './components/AssignEquipmentModal';
+import { RemessasView } from './components/RemessasView';
+import {
+  apiDevolverEquipamentoEstoque,
+  apiVincularEquipamentoCliente
+} from './services/supabase/equipamentosService';
 
 function TechnicalApp() {
   const { user, loading: authLoading, logout } = useAuth();
@@ -26,6 +35,9 @@ function TechnicalApp() {
   const [selectedCity, setSelectedCity] = useState('');
   const [activeOsForSignature, setActiveOsForSignature] = useState(null);
   const [historyModalData, setHistoryModalData] = useState(null);
+  const [whatsappReceipt, setWhatsappReceipt] = useState(null);
+  const [returnModalState, setReturnModalState] = useState(null);
+  const [assignPartnerTarget, setAssignPartnerTarget] = useState(null);
 
   const {
     loading: dataLoading,
@@ -35,16 +47,40 @@ function TechnicalApp() {
     clearData,
     startOs,
     completeOs,
+    reopenOs,
     getFilteredData
   } = useChamados({ showToast, updateMaletaMetrics });
 
+  const {
+    remessas,
+    loadingRemessas,
+    activeRemessasCount,
+    loadRemessas,
+    clearRemessas,
+    createRemessa,
+    confirmRemessaItem,
+    cancelRemessa
+  } = useRemessas({
+    showToast,
+    onAfterMutation: async () => {
+      const updatedParceiros = await loadData();
+      await loadRemessas(updatedParceiros);
+    }
+  });
+
+  const refreshAll = useCallback(async () => {
+    const loadedParceiros = await loadData();
+    await loadRemessas(loadedParceiros);
+  }, [loadData, loadRemessas]);
+
   useEffect(() => {
     if (user) {
-      loadData();
+      refreshAll();
     } else {
       clearData();
+      clearRemessas();
     }
-  }, [user, loadData, clearData]);
+  }, [user, refreshAll, clearData, clearRemessas]);
 
   const filteredData = useMemo(
     () => getFilteredData(currentTab, selectedCity),
@@ -62,32 +98,106 @@ function TechnicalApp() {
     }
   };
 
-  const handleCompleteOsSubmit = async (payload, pecasUtilizadas = []) => {
+  const handleCompleteOsSubmit = async (
+    payload,
+    pecasUtilizadas = [],
+    whatsappOptions = null,
+    trocaOptions = null
+  ) => {
     if (!activeOsForSignature) return;
     const clienteNome =
       activeOsForSignature.parceiro?.nome_principal ||
       activeOsForSignature.solicitante_nome ||
       'Cliente';
 
-    await completeOs(
+    const result = await completeOs(
       activeOsForSignature.id_os_chamados,
       payload,
       pecasUtilizadas,
       {
         numero_os: activeOsForSignature.numero_os,
-        clienteNome
-      }
+        clienteNome,
+        os: activeOsForSignature,
+        tecnicoNome: user?.nome || '',
+        usuarioId: user?.id || null
+      },
+      whatsappOptions,
+      trocaOptions
     );
     setActiveOsForSignature(null);
     setCurrentTab('concluido');
+
+    if (result?.whatsappReceipt?.mode === 'wa_link') {
+      setWhatsappReceipt(result.whatsappReceipt);
+    }
+  };
+
+  const handleReopenOs = async (os, options = {}) => {
+    const targetStatus = options.targetStatus === 'aberto' ? 'aberto' : 'em_atendimento';
+    const ok = await reopenOs(os, {
+      targetStatus,
+      motivo: options.motivo || '',
+      tecnicoNome: user?.nome || '',
+      estornarPecas: Boolean(options.estornarPecas)
+    });
+    if (ok) {
+      setCurrentTab(targetStatus);
+    }
+    return ok;
+  };
+
+  const handleOpenReturnModal = (equipmentOrNull = null) => {
+    setReturnModalState({ initialEquipment: equipmentOrNull });
+  };
+
+  const handleConfirmReturnEquipment = async ({
+    equipamentoId,
+    equipamentoLabel,
+    motivo,
+    ordemServicoId
+  }) => {
+    try {
+      await apiDevolverEquipamentoEstoque({
+        equipamentoId,
+        motivo,
+        tecnicoNome: user?.nome || '',
+        usuarioId: user?.id || null,
+        ordemServicoId
+      });
+      showToast(`${equipamentoLabel} devolvido ao estoque (Disponível)!`, 'success');
+      await refreshAll();
+      return true;
+    } catch (err) {
+      showToast(err.message || 'Erro ao devolver equipamento ao estoque.', 'error');
+      return false;
+    }
+  };
+
+  const handleConfirmAssignEquipment = async (payload) => {
+    try {
+      const res = await apiVincularEquipamentoCliente(payload);
+      showToast(
+        `${payload.equipamento.fullLabel} vinculada a ${payload.parceiro?.nome_principal || 'cliente'} (${res.tipoMovimentacao})!`,
+        'success'
+      );
+      await refreshAll();
+      return true;
+    } catch (err) {
+      showToast(err.message || 'Erro ao vincular equipamento ao cliente.', 'error');
+      return false;
+    }
   };
 
   const handleLogout = async () => {
     await logout();
     clearData();
+    clearRemessas();
     setSelectedCity('');
     setActiveOsForSignature(null);
     setHistoryModalData(null);
+    setWhatsappReceipt(null);
+    setReturnModalState(null);
+    setAssignPartnerTarget(null);
     setCurrentTab('aberto');
   };
 
@@ -120,7 +230,7 @@ function TechnicalApp() {
       <div className="bg-decor bg-decor-1"></div>
       <div className="bg-decor bg-decor-2"></div>
 
-      <Header user={user} onRefresh={loadData} onLogout={handleLogout} />
+      <Header user={user} onRefresh={refreshAll} onLogout={handleLogout} />
 
       <TabNav
         currentTab={currentTab}
@@ -130,6 +240,7 @@ function TechnicalApp() {
           emCurso: emCurso.length,
           concluidos: concluidos.length,
           clientes: filteredByCityParceiros.length,
+          remessasAtivas: activeRemessasCount,
           maletaTotal: maletaMetrics.total,
           maletaAlertas: maletaMetrics.alertas
         }}
@@ -140,15 +251,35 @@ function TechnicalApp() {
           selectedCity={selectedCity}
           onSelectCity={setSelectedCity}
           cities={availableCities}
-          totalCount={totalForCurrentTab}
+          totalCount={currentTab === 'remessas' ? remessas.length : totalForCurrentTab}
         />
       )}
 
       <main style={{ minHeight: '300px', position: 'relative', zIndex: 10 }}>
         {currentTab === 'maleta' ? (
           <TechMaleta showToast={showToast} onInventoryChange={updateMaletaMetrics} />
+        ) : currentTab === 'remessas' ? (
+          <RemessasView
+            remessas={remessas}
+            loading={loadingRemessas}
+            parceiros={parceiros}
+            selectedCity={selectedCity}
+            tecnicoNome={user?.nome || ''}
+            usuarioId={user?.id || null}
+            onCreateRemessa={createRemessa}
+            onConfirmRemessaItem={confirmRemessaItem}
+            onCancelRemessa={cancelRemessa}
+            showToast={showToast}
+          />
         ) : currentTab === 'clientes' ? (
-          <ClientList parceiros={parceiros} loading={loadingParceiros} selectedCity={selectedCity} />
+          <ClientList
+            parceiros={parceiros}
+            loading={loadingParceiros}
+            selectedCity={selectedCity}
+            onOpenHistory={handleOpenHistory}
+            onRequestReturnEquipment={handleOpenReturnModal}
+            onRequestAssignEquipment={setAssignPartnerTarget}
+          />
         ) : dataLoading ? (
           <div style={{ textAlign: 'center', padding: '50px 20px', color: '#94a3b8' }}>
             <i className="fa-solid fa-spinner fa-spin fa-2x" style={{ color: '#00a2e8' }}></i>
@@ -159,6 +290,8 @@ function TechnicalApp() {
             list={filteredList}
             selectedCity={selectedCity}
             onOpenHistory={handleOpenHistory}
+            onReopenOs={handleReopenOs}
+            onRequestReturnEquipment={handleOpenReturnModal}
           />
         ) : filteredList.length === 0 ? (
           <div style={{ textAlign: 'center', padding: '60px 20px', color: '#94a3b8' }}>
@@ -188,8 +321,17 @@ function TechnicalApp() {
       {activeOsForSignature && (
         <SignatureModal
           os={activeOsForSignature}
+          tecnicoNome={user?.nome || ''}
           onClose={() => setActiveOsForSignature(null)}
           onSubmit={handleCompleteOsSubmit}
+          showToast={showToast}
+        />
+      )}
+
+      {whatsappReceipt && (
+        <WhatsappReceiptModal
+          receipt={whatsappReceipt}
+          onClose={() => setWhatsappReceipt(null)}
           showToast={showToast}
         />
       )}
@@ -200,6 +342,26 @@ function TechnicalApp() {
           equipamentoLabel={historyModalData.equipamentoLabel}
           numeroSerie={historyModalData.numeroSerie}
           onClose={() => setHistoryModalData(null)}
+        />
+      )}
+
+      {returnModalState && (
+        <ReturnEquipmentModal
+          initialEquipment={returnModalState.initialEquipment}
+          onClose={() => setReturnModalState(null)}
+          onConfirm={handleConfirmReturnEquipment}
+          showToast={showToast}
+        />
+      )}
+
+      {assignPartnerTarget && (
+        <AssignEquipmentModal
+          parceiro={assignPartnerTarget}
+          tecnicoNome={user?.nome || ''}
+          usuarioId={user?.id || null}
+          onClose={() => setAssignPartnerTarget(null)}
+          onConfirm={handleConfirmAssignEquipment}
+          showToast={showToast}
         />
       )}
     </div>

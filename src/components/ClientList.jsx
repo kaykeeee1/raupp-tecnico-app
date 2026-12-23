@@ -1,7 +1,14 @@
 import React, { useState, useMemo } from 'react';
 import { extractPartnerCities, normalizeCityKey } from '../domain/parceiros/cityExtractor';
 
-export function ClientList({ parceiros, loading, selectedCity }) {
+export function ClientList({
+  parceiros,
+  loading,
+  selectedCity,
+  onOpenHistory,
+  onRequestReturnEquipment,
+  onRequestAssignEquipment
+}) {
   const [searchTerm, setSearchTerm] = useState('');
   const [expandedId, setExpandedId] = useState(null);
 
@@ -30,6 +37,9 @@ export function ClientList({ parceiros, loading, selectedCity }) {
       const locInfo = Array.isArray(p.localizacoes)
         ? p.localizacoes.map((l) => `${l.nome_site || ''} ${l.end_cidade || l.cidade || ''} ${l.end_bairro || ''} ${l.end_logradouro || ''}`).join(' ').toLowerCase()
         : '';
+      const eqInfo = Array.isArray(p.equipamentos)
+        ? p.equipamentos.map((e) => `${e.nome || ''} ${e.patrimonio || ''} ${e.numero_serie || ''} ${e.departamento || ''} ${e.endereco_ip || ''}`).join(' ').toLowerCase()
+        : '';
 
       return (
         nome.includes(term) ||
@@ -37,7 +47,8 @@ export function ClientList({ parceiros, loading, selectedCity }) {
         doc.includes(term) ||
         cidade.includes(term) ||
         bairro.includes(term) ||
-        locInfo.includes(term)
+        locInfo.includes(term) ||
+        eqInfo.includes(term)
       );
     });
   }, [parceiros, selectedCity, searchTerm]);
@@ -47,16 +58,40 @@ export function ClientList({ parceiros, loading, selectedCity }) {
       {/* Barra de Pesquisa */}
       <div className="os-card" style={{ padding: '14px 16px', margin: 0 }}>
         <div className="form-group-field" style={{ margin: 0 }}>
-          <label className="form-label-styled" style={{ marginBottom: '6px' }}>
-            <i className="fa-solid fa-magnifying-glass" style={{ marginRight: '6px', color: '#60a5fa' }}></i>
-            Buscar Cliente / Parceiro
-          </label>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+            <label className="form-label-styled" style={{ margin: 0 }}>
+              <i className="fa-solid fa-magnifying-glass" style={{ marginRight: '6px', color: '#60a5fa' }}></i>
+              Buscar Cliente / Parceiro
+            </label>
+            {onRequestReturnEquipment && (
+              <button
+                type="button"
+                onClick={() => onRequestReturnEquipment(null)}
+                style={{
+                  background: 'rgba(16, 185, 129, 0.15)',
+                  border: '1px solid rgba(16, 185, 129, 0.35)',
+                  color: '#34d399',
+                  padding: '5px 10px',
+                  borderRadius: '10px',
+                  fontSize: '0.74rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px'
+                }}
+              >
+                <i className="fa-solid fa-warehouse"></i>
+                Devolver Máquina p/ Estoque
+              </button>
+            )}
+          </div>
           <div style={{ position: 'relative' }}>
             <input
               type="text"
               className="input-styled"
               style={{ paddingLeft: '40px' }}
-              placeholder="Digite o nome, CNPJ/CPF, bairro ou cidade..."
+              placeholder="Digite o nome, CNPJ/CPF, cidade, impressora ou série..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
             />
@@ -135,16 +170,23 @@ export function ClientList({ parceiros, loading, selectedCity }) {
             const enderecoCompleto = partesEndereco.join(' - ');
             const mapsUrl = enderecoCompleto ? `https://maps.google.com/?q=${encodeURIComponent(enderecoCompleto)}` : '#';
             const localizacoes = p.localizacoes || [];
+            const equipamentos = p.equipamentos || [];
 
             return (
               <div className="os-card" key={pKey} style={{ padding: '14px 16px', margin: 0 }}>
                 {/* Visão Compacta */}
                 <div className="os-card-top" style={{ marginBottom: '6px' }}>
-                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                     <span className="os-tag" style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8' }}>
                       <i className="fa-solid fa-building" style={{ marginRight: '4px' }}></i>
                       {p.tipo_pessoa || 'PJ'}
                     </span>
+                    {equipamentos.length > 0 && (
+                      <span className="os-tag" style={{ background: 'rgba(16, 185, 129, 0.14)', color: '#34d399' }}>
+                        <i className="fa-solid fa-print" style={{ marginRight: '4px' }}></i>
+                        {equipamentos.length} {equipamentos.length === 1 ? 'impressora' : 'impressoras'}
+                      </span>
+                    )}
                     {p.doc_principal && (
                       <span style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: 500 }}>
                         Doc: <strong style={{ color: '#f1f5f9' }}>{p.doc_principal}</strong>
@@ -248,6 +290,112 @@ export function ClientList({ parceiros, loading, selectedCity }) {
                         </div>
                       </div>
                     )}
+
+                    {/* Impressoras Instaladas no Cliente */}
+                    <div style={{ marginTop: '10px', paddingTop: '8px', borderTop: '1px dashed rgba(255,255,255,0.1)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                        <strong style={{ fontSize: '0.72rem', color: '#34d399', textTransform: 'uppercase' }}>
+                          <i className="fa-solid fa-print" style={{ marginRight: '5px' }}></i>
+                          Impressoras Instaladas ({equipamentos.length}):
+                        </strong>
+                        {onRequestAssignEquipment && (
+                          <button
+                            type="button"
+                            onClick={() => onRequestAssignEquipment(p)}
+                            style={{
+                              background: 'rgba(56, 189, 248, 0.15)',
+                              border: '1px solid rgba(56, 189, 248, 0.35)',
+                              color: '#38bdf8',
+                              padding: '4px 9px',
+                              borderRadius: '8px',
+                              fontSize: '0.71rem',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px'
+                            }}
+                          >
+                            <i className="fa-solid fa-plus"></i> Instalar / Retornar Máquina
+                          </button>
+                        )}
+                      </div>
+
+                      {equipamentos.length === 0 ? (
+                        <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
+                          Nenhuma impressora instalada vinculada a este cliente.
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                          {equipamentos.map((eq) => (
+                            <div
+                              key={eq.id_equipamentos}
+                              style={{
+                                fontSize: '0.78rem',
+                                color: '#e2e8f0',
+                                background: 'rgba(16, 185, 129, 0.08)',
+                                padding: '8px 10px',
+                                borderRadius: '8px',
+                                border: '1px solid rgba(16, 185, 129, 0.2)',
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: '8px',
+                                flexWrap: 'wrap'
+                              }}
+                            >
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                <strong style={{ color: '#f8fafc' }}>{eq.nome}</strong>
+                                <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
+                                  {[
+                                    eq.patrimonio ? `Pat. ${eq.patrimonio}` : '',
+                                    eq.numero_serie ? `Série: ${eq.numero_serie}` : '',
+                                    eq.departamento ? `Setor: ${eq.departamento}` : '',
+                                    eq.endereco_ip ? `IP: ${eq.endereco_ip}` : ''
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ') || 'Sem dados adicionais'}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                {onOpenHistory && (
+                                  <button
+                                    type="button"
+                                    className="btn-mobile btn-call"
+                                    style={{ padding: '4px 10px', fontSize: '0.72rem' }}
+                                    onClick={() => onOpenHistory(eq.id_equipamentos, eq.nome, eq.numero_serie)}
+                                  >
+                                    <i className="fa-solid fa-clock-rotate-left"></i> Histórico
+                                  </button>
+                                )}
+                                {onRequestReturnEquipment && (
+                                  <button
+                                    type="button"
+                                    className="btn-mobile"
+                                    style={{
+                                      padding: '4px 10px',
+                                      fontSize: '0.72rem',
+                                      background: 'rgba(16, 185, 129, 0.16)',
+                                      border: '1px solid rgba(16, 185, 129, 0.35)',
+                                      color: '#34d399'
+                                    }}
+                                    onClick={() =>
+                                      onRequestReturnEquipment({
+                                        id: eq.id_equipamentos,
+                                        nome: eq.nome,
+                                        fullLabel: `${eq.nome}${eq.patrimonio ? ` (Pat. ${eq.patrimonio})` : ''}${eq.numero_serie ? ` · Série ${eq.numero_serie}` : ''}`
+                                      })
+                                    }
+                                  >
+                                    <i className="fa-solid fa-warehouse"></i> Estoque
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
 
                     {/* Botões de Ação Rápida */}
                     <div className="actions-grid" style={{ marginTop: '14px' }}>
