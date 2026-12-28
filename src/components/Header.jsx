@@ -1,6 +1,10 @@
 import React from 'react';
 
 export function Header({ user, onRefresh, onLogout }) {
+  const handleLogout = () => {
+    onLogout();
+  };
+
   return (
     <header className="app-header">
       <div className="header-title-area">
@@ -31,7 +35,7 @@ export function Header({ user, onRefresh, onLogout }) {
         </button>
 
         <button
-          onClick={onLogout}
+          onClick={handleLogout}
           className="btn-mobile"
           style={{
             padding: '9px 13px',

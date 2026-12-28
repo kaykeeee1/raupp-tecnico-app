@@ -1,8 +1,13 @@
 import React, { useState } from 'react';
 import { extractPrinterInfo } from '../domain/equipamentos/brandDetector';
+import { parseClosedOsLaudo } from '../domain/chamados/laudoParser';
+import { OsChecklistSummary } from './OsChecklistSummary';
 
-export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpenHistory, onReopenOs }) {
+const KNOWN_PRIO_CLASSES = new Set(['urgente', 'alta', 'normal', 'baixa']);
+
+export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpenHistory }) {
   const [expanded, setExpanded] = useState(currentTab === 'em_atendimento');
+  const [starting, setStarting] = useState(false);
 
   const parceiro = os.parceiro || {};
   const loc = os.parceiro_localizacao || {};
@@ -10,14 +15,28 @@ export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpen
 
   const { detectedBrand, fullPrinterName, numSerie } = extractPrinterInfo(equip, os);
 
-  const prioClass = `prio-${(os.prioridade || 'normal').toLowerCase()}`;
+  const normalizedPrio = String(os.prioridade || 'normal')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+  const prioClass = `prio-${KNOWN_PRIO_CLASSES.has(normalizedPrio) ? normalizedPrio : 'normal'}`;
   const numOsFormatted = os.numero_os ? `OS #${os.numero_os}` : `OS #${String(os.id_os_chamados || '').substring(0, 8).toUpperCase()}`;
 
+  const handleStartClick = async () => {
+    if (starting) return;
+    setStarting(true);
+    try {
+      await onStartOs(os.id_os_chamados);
+    } finally {
+      setStarting(false);
+    }
+  };
 
-  // Telefone / Contatos (nunca usar doc_principal/CNPJ como telefone)
+  // Telefone / Contatos (sem usar CPF/CNPJ como telefone)
   const foneCliente = os.solicitante_telefone || loc.contato1_fone || parceiro.contato1_fone || '';
-  const foneClean = foneCliente.replace(/\D/g, '');
-  const hasPhone = foneClean.length >= 8 && foneClean.length <= 13;
+  const foneClean = String(foneCliente).replace(/\D/g, '');
+  const hasPhone = foneClean.length >= 8;
   const waNumber = foneClean.startsWith('55') && foneClean.length >= 12 ? foneClean : `55${foneClean}`;
 
   // Endereço Completo real
@@ -42,18 +61,10 @@ export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpen
   const mapsUrl = enderecoCompleto ? `https://maps.google.com/?q=${encodeURIComponent(enderecoCompleto)}` : '#';
 
   // Tratamento do Laudo Técnico + Assinatura Digital embutida
-  let laudoTexto = os.laudo_tecnico || '';
-  let laudoAssinatura = null;
-
-  if (laudoTexto.includes('---ASSINATURA---')) {
-    const parts = laudoTexto.split('---ASSINATURA---');
-    laudoTexto = parts[0].trim();
-    laudoAssinatura = parts[1] ? parts[1].trim() : null;
-  } else if (laudoTexto.includes('[Assinatura Digital]:')) {
-    const parts = laudoTexto.split('[Assinatura Digital]:');
-    laudoTexto = parts[0].trim();
-    laudoAssinatura = parts[1] ? parts[1].trim() : null;
-  }
+  const {
+    laudoPrincipal: laudoTexto,
+    assinaturaSrc: validSignatureSrc
+  } = parseClosedOsLaudo(os.laudo_tecnico, os.medidor_atendimento);
 
   const getBrandBadgeStyle = (brand = '') => {
     const b = (brand || '').toLowerCase();
@@ -174,62 +185,28 @@ export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpen
         WebkitBoxOrient: 'vertical',
         overflow: 'hidden'
       }}>
-        <strong style={{ color: '#60a5fa' }}>Problema:</strong> {os.descricao_problema}
+        <strong style={{ color: '#60a5fa' }}>Problema:</strong> {os.descricao_problema || 'Não informado'}
       </div>
-
-      {/* Alerta Preventivo da Última Visita (Peça no Fim da Vida Útil) */}
-      {os.alerta_preventivo && (
-        <div
-          style={{
-            background: 'rgba(245, 158, 11, 0.14)',
-            border: '1px solid rgba(245, 158, 11, 0.45)',
-            borderLeft: '4px solid #f59e0b',
-            borderRadius: '10px',
-            padding: '8px 11px',
-            marginBottom: '10px',
-            fontSize: '0.78rem',
-            lineHeight: 1.35,
-            color: '#fef3c7'
-          }}
-        >
-          <strong style={{ color: '#fbbf24', display: 'block', fontSize: '0.72rem', textTransform: 'uppercase', marginBottom: '2px' }}>
-            <i className="fa-solid fa-triangle-exclamation" style={{ marginRight: '5px' }}></i>
-            {currentTab === 'concluido'
-              ? 'Alerta Preventivo Registrado (Peça no Fim da Vida Útil):'
-              : 'Aviso da Última Visita (Levar Peça):'}
-          </strong>
-          <span>{os.alerta_preventivo}</span>
-        </div>
-      )}
 
       {/* Ações diretas rápidas de fluxo */}
       {!expanded && (
         <div style={{ marginTop: '10px', display: 'flex', gap: '8px' }}>
           {currentTab === 'aberto' && (
-            <button className="btn-mobile btn-start" onClick={() => onStartOs(os.id_os_chamados)} style={{ padding: '9px 14px', fontSize: '0.86rem' }}>
-              <i className="fa-solid fa-play"></i> Iniciar Atendimento
+            <button
+              type="button"
+              className="btn-mobile btn-start"
+              onClick={handleStartClick}
+              disabled={starting}
+              style={{ padding: '9px 14px', fontSize: '0.86rem' }}
+            >
+              <i className={`fa-solid ${starting ? 'fa-spinner fa-spin' : 'fa-play'}`}></i>{' '}
+              {starting ? 'Iniciando...' : 'Iniciar Atendimento'}
             </button>
           )}
 
           {currentTab === 'em_atendimento' && (
             <button className="btn-mobile btn-complete" onClick={() => onOpenSignatureModal(os)} style={{ padding: '9px 14px', fontSize: '0.86rem' }}>
               <i className="fa-solid fa-signature"></i> Concluir & Coletar Assinatura
-            </button>
-          )}
-
-          {currentTab === 'concluido' && onReopenOs && (
-            <button
-              className="btn-mobile"
-              onClick={() => onReopenOs(os)}
-              style={{
-                padding: '9px 14px',
-                fontSize: '0.84rem',
-                background: 'rgba(245, 158, 11, 0.16)',
-                border: '1px solid rgba(245, 158, 11, 0.45)',
-                color: '#fbbf24'
-              }}
-            >
-              <i className="fa-solid fa-rotate-left"></i> Reabrir Chamado (Gerar Retorno)
             </button>
           )}
         </div>
@@ -252,9 +229,8 @@ export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpen
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                   {detectedBrand && (
                     <span style={{
-                      background: brandStyle.bg,
-                      color: brandStyle.color,
-                      boxShadow: `0 2px 8px ${brandStyle.shadow}`,
+                      background: 'linear-gradient(135deg, #00a2e8, #0284c7)',
+                      color: '#ffffff',
                       padding: '2px 8px',
                       borderRadius: '6px',
                       fontSize: '0.72rem',
@@ -302,18 +278,20 @@ export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpen
             )}
           </div>
 
+          {os.tecnico_nome && (
+            <div className="card-detail-row">
+              <i className="fa-solid fa-user-gear" style={{ color: '#38bdf8' }}></i>
+              <span>
+                {currentTab === 'em_atendimento' ? 'Em atendimento por:' : 'Técnico:'}{' '}
+                <strong style={{ color: '#fff' }}>{os.tecnico_nome}</strong>
+              </span>
+            </div>
+          )}
 
           {os.solicitante_nome && (
             <div className="card-detail-row">
               <i className="fa-solid fa-user"></i>
               <span>Solicitante: <strong style={{ color: '#fff' }}>{os.solicitante_nome}</strong> {foneCliente ? `(${foneCliente})` : ''}</span>
-            </div>
-          )}
-
-          {os.medidor_atendimento != null && (
-            <div className="card-detail-row">
-              <i className="fa-solid fa-gauge-high"></i>
-              <span>Contador Registrado: <strong style={{ color: '#fff' }}>{Number(os.medidor_atendimento).toLocaleString('pt-BR')}</strong> páginas</span>
             </div>
           )}
 
@@ -324,14 +302,14 @@ export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpen
               </strong>
               <span style={{ color: '#f1f5f9', whiteSpace: 'pre-wrap' }}>{laudoTexto}</span>
 
-              {laudoAssinatura && (
+              {validSignatureSrc && (
                 <div style={{ marginTop: '10px', paddingTop: '8px', borderTop: '1px dashed rgba(52, 211, 153, 0.3)' }}>
                   <strong style={{ color: '#60a5fa', fontSize: '0.72rem', display: 'block', textTransform: 'uppercase', marginBottom: '6px' }}>
                     <i className="fa-solid fa-signature" style={{ marginRight: '4px', color: '#60a5fa' }}></i> Assinatura Digital do Cliente:
                   </strong>
                   <div style={{ background: '#ffffff', borderRadius: '6px', padding: '6px 12px', display: 'inline-block', maxWidth: '100%' }}>
                     <img
-                      src={laudoAssinatura}
+                      src={validSignatureSrc}
                       alt="Assinatura do Cliente"
                       style={{ maxHeight: '65px', display: 'block', maxWidth: '100%', objectFit: 'contain' }}
                     />
@@ -339,6 +317,10 @@ export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpen
                 </div>
               )}
             </div>
+          )}
+
+          {os.checklist_atendimento && (
+            <OsChecklistSummary checklistData={os.checklist_atendimento} />
           )}
 
           <div className="actions-grid">
@@ -355,28 +337,15 @@ export function OsCard({ os, currentTab, onStartOs, onOpenSignatureModal, onOpen
             )}
 
             {currentTab === 'aberto' && (
-              <button className="btn-mobile btn-start" onClick={() => onStartOs(os.id_os_chamados)}>
-                <i className="fa-solid fa-play"></i> Iniciar Atendimento
+              <button type="button" className="btn-mobile btn-start" onClick={handleStartClick} disabled={starting}>
+                <i className={`fa-solid ${starting ? 'fa-spinner fa-spin' : 'fa-play'}`}></i>{' '}
+                {starting ? 'Iniciando...' : 'Iniciar Atendimento'}
               </button>
             )}
 
             {currentTab === 'em_atendimento' && (
               <button className="btn-mobile btn-complete" onClick={() => onOpenSignatureModal(os)}>
                 <i className="fa-solid fa-signature"></i> Concluir & Coletar Assinatura
-              </button>
-            )}
-
-            {currentTab === 'concluido' && onReopenOs && (
-              <button
-                className="btn-mobile"
-                onClick={() => onReopenOs(os)}
-                style={{
-                  background: 'rgba(245, 158, 11, 0.16)',
-                  border: '1px solid rgba(245, 158, 11, 0.45)',
-                  color: '#fbbf24'
-                }}
-              >
-                <i className="fa-solid fa-rotate-left"></i> Reabrir Chamado (Gerar Retorno)
               </button>
             )}
           </div>

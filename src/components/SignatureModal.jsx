@@ -1,88 +1,228 @@
-import React, { useRef, useState, useEffect, useCallback } from 'react';
-import { getEstoqueVolante, darBaixaPecasOS } from '../services/supabase/produtosService';
-import { salvarAlertaPreventivoLocal } from '../services/supabase/chamadosService';
-import { extractPrinterInfo, classifyPecaCompatibility } from '../domain/equipamentos/brandDetector';
+import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react';
+import { getEstoqueVolante } from '../services/supabase/produtosService';
+import { extractPrinterInfo } from '../domain/equipamentos/brandDetector';
+import { classifySupplyForOs, groupSuppliesByModel } from '../domain/produtos/supplyOrganizer';
+import {
+  createInitialChecklistData,
+  getChecklistStats,
+  formatChecklistForLaudo
+} from '../domain/chamados/checklistTemplate';
+import { OsChecklistSection } from './OsChecklistSection';
+import { EquipmentSwapSection } from './EquipmentSwapSection';
+import { apiFetchEquipamentosDisponiveis } from '../services/supabase/equipamentosService';
+import { apiFetchWhatsappTemplate } from '../services/supabase/whatsappService';
+import {
+  DEFAULT_OS_STATUS_TEMPLATE,
+  resolveOsWhatsappTarget,
+  renderOsStatusMessage,
+  sanitizePhoneDigits
+} from '../domain/whatsapp/osSummaryBuilder';
 
-const CHECKLIST_ETAPAS = [
-  {
-    id: 'limpeza',
-    label: 'Limpeza interna e externa (óptica, vidro do scanner e tracionadores/roletes)'
-  },
-  {
-    id: 'desgaste',
-    label: 'Verificação de desgaste de peças (fusor, cilindro, unidade de imagem e pickup roller)'
-  },
-  {
-    id: 'teste',
-    label: 'Impressão de página de teste / relatório de configuração e verificação de qualidade'
-  }
-];
-
-const PECAS_DESGASTE_COMUNS = [
-  'Fusor / Unidade Fusora',
-  'Cilindro / Drum',
-  'Roletes / Pickup Roller',
-  'Unidade de Imagem',
-  'Belt / Correia de Transferência'
-];
-
-export function SignatureModal({ os, onClose, onSubmit, showToast }) {
+export function SignatureModal({ os, tecnicoNome = '', onClose, onSubmit, showToast }) {
   const canvasRef = useRef(null);
+  const hasSignatureRef = useRef(false);
   const [laudo, setLaudo] = useState('');
   const [contadorPb, setContadorPb] = useState('');
   const [contadorCor, setContadorCor] = useState('');
   const [isDrawing, setIsDrawing] = useState(false);
   const [hasSignature, setHasSignature] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [checklist, setChecklist] = useState({
-    limpeza: false,
-    desgaste: false,
-    teste: false
-  });
-
-  const totalChecklist = CHECKLIST_ETAPAS.length;
-  const concluidosChecklist = CHECKLIST_ETAPAS.filter(etapa => checklist[etapa.id]).length;
-  const checklistCompleto = concluidosChecklist === totalChecklist;
-
-  const toggleChecklistItem = (id) => {
-    setChecklist(prev => ({ ...prev, [id]: !prev[id] }));
-  };
-
-  // Estados para Alerta Preventivo (Peça no Fim da Vida Útil)
-  const [temAlertaPreventivo, setTemAlertaPreventivo] = useState(false);
-  const [pecaFimVida, setPecaFimVida] = useState('');
-  const [obsFimVida, setObsFimVida] = useState('');
-  const [gerarOsPreventiva, setGerarOsPreventiva] = useState(true);
 
   // Estados para Peças da Maleta
   const [estoqueVolante, setEstoqueVolante] = useState([]);
   const [selectedPecaId, setSelectedPecaId] = useState('');
   const [qtdPecaUsada, setQtdPecaUsada] = useState('1');
   const [pecasUtilizadas, setPecasUtilizadas] = useState([]);
+  const [showAllModels, setShowAllModels] = useState(false);
 
-  const equip = os?.equipamento || {};
-  const { detectedBrand, fullPrinterName, numSerie } = extractPrinterInfo(equip, os);
+  // Estado do Checklist Técnico (7 categorias, 20 itens + observações)
+  const [checklistData, setChecklistData] = useState(() => createInitialChecklistData());
+  const [expandedCategories, setExpandedCategories] = useState({ 0: true });
 
-  // Filtra estritamente apenas peças e insumos compatíveis com a Marca / Modelo deste equipamento
-  const pecasCompativeis = estoqueVolante
-    .map(p => ({
-      ...p,
-      nivelCompat: classifyPecaCompatibility(p, equip, os)
-    }))
-    .filter(p => p.nivelCompat === 'modelo' || p.nivelCompat === 'marca');
+  // Estado do Comprovante Automático no WhatsApp (marcado por padrão)
+  const initialWhatsappTarget = useMemo(() => resolveOsWhatsappTarget(os), [os]);
+  const [enviarWhatsapp, setEnviarWhatsapp] = useState(true);
+  const [whatsappPhone, setWhatsappPhone] = useState(() => initialWhatsappTarget.rawPhone);
+  const [whatsappTemplateContent, setWhatsappTemplateContent] = useState(DEFAULT_OS_STATUS_TEMPLATE);
+  const [showWhatsappPreview, setShowWhatsappPreview] = useState(false);
 
   useEffect(() => {
-    // Carrega peças disponíveis na maleta do técnico
+    let active = true;
+    async function loadTemplate() {
+      const tpl = await apiFetchWhatsappTemplate('os_status');
+      if (active && tpl?.conteudo) {
+        setWhatsappTemplateContent(tpl.conteudo);
+      }
+    }
+    loadTemplate();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Estado de Troca de Equipamento
+  const [houveTrocaEquipamento, setHouveTrocaEquipamento] = useState(false);
+  const [availableEquipments, setAvailableEquipments] = useState([]);
+  const [loadingEquipments, setLoadingEquipments] = useState(false);
+  const [equipmentsLoaded, setEquipmentsLoaded] = useState(false);
+  const [swapData, setSwapData] = useState({
+    novoEquipamentoId: '',
+    destinoAntigo: 'Em Manutenção',
+    tipoTroca: 'definitiva',
+    contadorRetirada: '',
+    contadorInstalacao: '',
+    enderecoIp: '',
+    setor: ''
+  });
+
+  const handleToggleTroca = async (nextEnabled) => {
+    setHouveTrocaEquipamento(nextEnabled);
+    if (!nextEnabled || equipmentsLoaded || loadingEquipments) return;
+
+    try {
+      setLoadingEquipments(true);
+      const list = await apiFetchEquipamentosDisponiveis();
+      setAvailableEquipments(list);
+      setEquipmentsLoaded(true);
+    } catch (err) {
+      console.warn('Erro ao carregar equipamentos disponíveis:', err);
+      if (showToast) {
+        showToast(err.message || 'Não foi possível carregar equipamentos disponíveis.', 'warning');
+      }
+    } finally {
+      setLoadingEquipments(false);
+    }
+  };
+
+  const selectedSwapEquip = useMemo(
+    () => availableEquipments.find((eq) => String(eq.id) === String(swapData.novoEquipamentoId)) || null,
+    [availableEquipments, swapData.novoEquipamentoId]
+  );
+
+  const swapSummaryForPreview = useMemo(() => {
+    if (!houveTrocaEquipamento || !selectedSwapEquip) return null;
+    return {
+      equipamentoNovoNome: selectedSwapEquip.fullLabel,
+      destinoAntigo: swapData.destinoAntigo,
+      tipoTroca: swapData.tipoTroca,
+      contadorRetirada: swapData.contadorRetirada !== '' ? swapData.contadorRetirada : contadorPb,
+      contadorInstalacao: swapData.contadorInstalacao,
+      enderecoIp: swapData.enderecoIp.trim(),
+      setor: swapData.setor.trim()
+    };
+  }, [houveTrocaEquipamento, selectedSwapEquip, swapData, contadorPb]);
+
+  const whatsappPreviewMessage = useMemo(() => {
+    if (!showWhatsappPreview) return '';
+    return renderOsStatusMessage({
+      templateContent: whatsappTemplateContent,
+      os,
+      laudoPrincipal: laudo.trim() || '(Laudo técnico será inserido aqui)',
+      pecasUtilizadas,
+      contadorPb: contadorPb !== '' ? contadorPb : undefined,
+      contadorCor: contadorCor !== '' ? contadorCor : undefined,
+      checklistData,
+      trocaEquipamento: swapSummaryForPreview,
+      hasSignature: true,
+      tecnicoNome
+    });
+  }, [
+    showWhatsappPreview,
+    whatsappTemplateContent,
+    os,
+    laudo,
+    pecasUtilizadas,
+    contadorPb,
+    contadorCor,
+    checklistData,
+    swapSummaryForPreview,
+    tecnicoNome
+  ]);
+
+  const handleToggleCategory = (catIdx) => {
+    setExpandedCategories(prev => ({ ...prev, [catIdx]: !prev[catIdx] }));
+  };
+
+  const handleSetItemStatus = (catIdx, itemIdx, nextStatus) => {
+    setChecklistData(prev => ({
+      ...prev,
+      checklist: prev.checklist.map((cat, cIdx) =>
+        cIdx !== catIdx
+          ? cat
+          : {
+              ...cat,
+              itens: cat.itens.map((item, iIdx) =>
+                iIdx !== itemIdx ? item : { ...item, status: nextStatus }
+              )
+            }
+      )
+    }));
+  };
+
+  const handleMarkCategoryOk = (catIdx) => {
+    setChecklistData(prev => ({
+      ...prev,
+      checklist: prev.checklist.map((cat, cIdx) =>
+        cIdx !== catIdx
+          ? cat
+          : {
+              ...cat,
+              itens: cat.itens.map(item => ({ ...item, status: 'ok' }))
+            }
+      )
+    }));
+  };
+
+  const handleChangeChecklistObs = (value) => {
+    setChecklistData(prev => ({ ...prev, observacoes: value }));
+  };
+
+  const printerInfo = useMemo(
+    () => extractPrinterInfo(os?.equipamento || {}, os || {}),
+    [os]
+  );
+
+  useEffect(() => {
+    let active = true;
     async function loadItems() {
       try {
         const items = await getEstoqueVolante();
-        setEstoqueVolante((items || []).filter(i => i.quantidade > 0));
+        if (active) {
+          setEstoqueVolante(items.filter(i => i.quantidade > 0));
+        }
       } catch (err) {
-        console.warn('Erro ao carregar maleta:', err);
+        console.warn('Erro ao carregar peças da maleta:', err);
       }
     }
     loadItems();
+    return () => {
+      active = false;
+    };
   }, []);
+
+  const { compatibleItems, sameBrandGroups, otherGroups } = useMemo(() => {
+    const exact = [];
+    const sameBrand = [];
+    const others = [];
+
+    estoqueVolante.forEach(item => {
+      const tier = classifySupplyForOs(item, os);
+      if (tier === 'exact') exact.push(item);
+      else if (tier === 'brand') sameBrand.push(item);
+      else others.push(item);
+    });
+
+    exact.sort((a, b) => a.nome.localeCompare(b.nome));
+
+    return {
+      compatibleItems: exact,
+      sameBrandGroups: groupSuppliesByModel(sameBrand),
+      otherGroups: groupSuppliesByModel(others)
+    };
+  }, [estoqueVolante, os]);
+
+  const hasExactMatches = compatibleItems.length > 0;
+  const showingOnlyCompatible = hasExactMatches && !showAllModels;
 
   const handleAddPecaOS = () => {
     if (!selectedPecaId) {
@@ -93,26 +233,31 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
     const pecaObj = estoqueVolante.find(p => String(p.id) === String(selectedPecaId));
     if (!pecaObj) return;
 
-    const qtd = parseInt(qtdPecaUsada) || 1;
-    if (qtd < 1) {
-      showToast('Informe uma quantidade válida.', 'warning');
+    const qtd = parseInt(qtdPecaUsada, 10);
+    if (isNaN(qtd) || qtd < 1) {
+      showToast('Informe uma quantidade válida (mínimo 1).', 'warning');
       return;
     }
-    const jaAdicionada = pecasUtilizadas.find(p => String(p.id) === String(pecaObj.id))?.qtdUtilizada || 0;
-    if (qtd + jaAdicionada > pecaObj.quantidade) {
+
+    const existente = pecasUtilizadas.find(p => String(p.id) === String(pecaObj.id));
+    const qtdAcumulada = (existente ? existente.qtdUtilizada : 0) + qtd;
+
+    if (qtdAcumulada > pecaObj.quantidade) {
       showToast(`Você possui apenas ${pecaObj.quantidade} unidades de ${pecaObj.nome} na maleta.`, 'warning');
       return;
     }
 
-    // Se já estiver na lista, apenas soma a quantidade
-    const idx = pecasUtilizadas.findIndex(p => String(p.id) === String(pecaObj.id));
-    if (idx !== -1) {
-      setPecasUtilizadas(pecasUtilizadas.map((p, i) =>
-        i === idx ? { ...p, qtdUtilizada: p.qtdUtilizada + qtd } : p
-      ));
+    if (existente) {
+      setPecasUtilizadas(prev =>
+        prev.map(p =>
+          String(p.id) === String(pecaObj.id)
+            ? { ...p, qtdUtilizada: p.qtdUtilizada + qtd }
+            : p
+        )
+      );
     } else {
-      setPecasUtilizadas([
-        ...pecasUtilizadas,
+      setPecasUtilizadas(prev => [
+        ...prev,
         {
           id: pecaObj.id,
           nome: pecaObj.nome,
@@ -128,23 +273,21 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
   };
 
   const handleRemovePecaOS = (id) => {
-    setPecasUtilizadas(pecasUtilizadas.filter(p => p.id !== id));
+    setPecasUtilizadas(prev => prev.filter(p => String(p.id) !== String(id)));
   };
-
-  const hasSignatureRef = useRef(false);
-  const lastPosRef = useRef(null);
-  const strokeDistanceRef = useRef(0);
-  useEffect(() => { hasSignatureRef.current = hasSignature; }, [hasSignature]);
 
   const resizeCanvas = useCallback(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || !canvas.parentElement) return;
     const rect = canvas.parentElement.getBoundingClientRect();
+    const targetWidth = Math.max(1, Math.round(rect.width));
+
+    if (canvas.width === targetWidth && canvas.height === 160) {
+      return;
+    }
 
     let tempImgData = null;
-    const oldWidth = canvas.width;
-    const oldHeight = canvas.height;
-    if (oldWidth > 0 && oldHeight > 0) {
+    if (canvas.width > 0 && canvas.height > 0 && hasSignatureRef.current) {
       try {
         tempImgData = canvas.toDataURL('image/png');
       } catch {
@@ -152,7 +295,7 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
       }
     }
 
-    canvas.width = rect.width;
+    canvas.width = targetWidth;
     canvas.height = 160;
 
     const ctx = canvas.getContext('2d');
@@ -163,7 +306,7 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    if (tempImgData && hasSignatureRef.current) {
+    if (tempImgData) {
       const img = new Image();
       img.onload = () => {
         ctx.drawImage(img, 0, 0);
@@ -173,17 +316,10 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
   }, []);
 
   useEffect(() => {
-    if (canvasRef.current) {
-      resizeCanvas();
-    }
+    resizeCanvas();
 
     const handleResize = () => {
-      if (canvasRef.current && canvasRef.current.parentElement) {
-        const rect = canvasRef.current.parentElement.getBoundingClientRect();
-        if (rect.width > 0 && canvasRef.current.width !== rect.width) {
-          resizeCanvas();
-        }
-      }
+      resizeCanvas();
     };
 
     window.addEventListener('resize', handleResize);
@@ -193,53 +329,54 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
   const getPos = (e) => {
     const canvas = canvasRef.current;
     const rect = canvas.getBoundingClientRect();
-    if (e.touches && e.touches.length > 0) {
-      return {
-        x: e.touches[0].clientX - rect.left,
-        y: e.touches[0].clientY - rect.top
-      };
-    }
+    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+    const clientX = e.touches && e.touches.length > 0 ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches && e.touches.length > 0 ? e.touches[0].clientY : e.clientY;
     return {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top
+      x: (clientX - rect.left) * scaleX,
+      y: (clientY - rect.top) * scaleY
     };
   };
 
   const handleStart = (e) => {
-    e.preventDefault();
-    setIsDrawing(true);
+    if (e.cancelable) e.preventDefault();
     const canvas = canvasRef.current;
+    if (!canvas) return;
+    setIsDrawing(true);
     const ctx = canvas.getContext('2d');
     const pos = getPos(e);
-    lastPosRef.current = pos;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
     ctx.beginPath();
     ctx.moveTo(pos.x, pos.y);
+    ctx.lineTo(pos.x + 0.01, pos.y + 0.01);
+    ctx.stroke();
+    if (!hasSignatureRef.current) {
+      hasSignatureRef.current = true;
+      setHasSignature(true);
+    }
   };
 
   const handleMove = (e) => {
     if (!isDrawing) return;
-    e.preventDefault();
+    if (e.cancelable) e.preventDefault();
     const canvas = canvasRef.current;
+    if (!canvas) return;
+    if (!hasSignatureRef.current) {
+      hasSignatureRef.current = true;
+      setHasSignature(true);
+    }
     const ctx = canvas.getContext('2d');
     const pos = getPos(e);
-
-    if (lastPosRef.current) {
-      const dx = pos.x - lastPosRef.current.x;
-      const dy = pos.y - lastPosRef.current.y;
-      strokeDistanceRef.current += Math.hypot(dx, dy);
-      if (strokeDistanceRef.current >= 15 && !hasSignature) {
-        setHasSignature(true);
-      }
-    }
-    lastPosRef.current = pos;
-
     ctx.lineTo(pos.x, pos.y);
     ctx.stroke();
   };
 
   const handleEnd = () => {
     setIsDrawing(false);
-    lastPosRef.current = null;
   };
 
   const clearCanvas = () => {
@@ -248,21 +385,30 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    strokeDistanceRef.current = 0;
-    lastPosRef.current = null;
+    hasSignatureRef.current = false;
     setHasSignature(false);
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!checklistCompleto) {
-      showToast('Por favor, conclua todas as etapas obrigatórias do Checklist Técnico.', 'warning');
+    const checklistStats = getChecklistStats(checklistData.checklist);
+    if (checklistStats.pendentes > 0) {
+      const firstPendingIdx = checklistData.checklist.findIndex(cat =>
+        cat.itens.some(item => item.status === 'pendente')
+      );
+      if (firstPendingIdx !== -1) {
+        setExpandedCategories(prev => ({ ...prev, [firstPendingIdx]: true }));
+        const catName = checklistData.checklist[firstPendingIdx].categoria;
+        showToast(
+          `Faltam ${checklistStats.pendentes} item(ns) no checklist (ex.: ${catName}).`,
+          'warning'
+        );
+      } else {
+        showToast('Preencha todos os itens do checklist técnico antes de concluir.', 'warning');
+      }
       return;
     }
-    if (temAlertaPreventivo && !pecaFimVida.trim()) {
-      showToast('Informe qual peça está no fim da vida útil (ex: Fusor, Cilindro).', 'warning');
-      return;
-    }
+
     if (!laudo.trim()) {
       showToast('Por favor, descreva o laudo técnico do atendimento.', 'warning');
       return;
@@ -272,89 +418,136 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
       return;
     }
 
+    if (enviarWhatsapp && sanitizePhoneDigits(whatsappPhone).length < 8) {
+      showToast('Informe um WhatsApp válido do cliente ou desmarque o envio do resumo.', 'warning');
+      return;
+    }
+
+    if (houveTrocaEquipamento && !selectedSwapEquip) {
+      showToast('Selecione a impressora substituta disponível ou desmarque a opção de troca.', 'warning');
+      return;
+    }
+
     const canvas = canvasRef.current;
     const signatureBase64 = canvas.toDataURL('image/png');
 
     try {
       setLoading(true);
 
-      const resumoChecklistText =
-        '\n--- CHECKLIST TÉCNICO EXECUTADO ---\n' +
-        CHECKLIST_ETAPAS.map(etapa => `[✓] ${etapa.label}`).join('\n');
-
-      let resumoAlertaPreventivoText = '';
-      let textoAlertaCurto = '';
-      if (temAlertaPreventivo && pecaFimVida.trim()) {
-        const detalhe = obsFimVida.trim() || 'Vai durar apenas mais algumas impressões — levar peça na próxima visita.';
-        textoAlertaCurto = `${pecaFimVida.trim()} (${fullPrinterName}) — ${detalhe}`;
-        resumoAlertaPreventivoText =
-          `\n--- ALERTA PREVENTIVO (PEÇA NO FIM DA VIDA ÚTIL) ---\n` +
-          `⚠️ ${textoAlertaCurto}`;
-      }
-
-      // Formata contadores P&B e Color no laudo quando informados
-      const pbVal = contadorPb !== '' ? parseInt(contadorPb, 10) : undefined;
-      const corVal = contadorCor !== '' ? parseInt(contadorCor, 10) : undefined;
-      if ((pbVal !== undefined && pbVal < 0) || (corVal !== undefined && corVal < 0)) {
-        showToast('Os contadores não podem ter valores negativos.', 'warning');
+      const rawPb = contadorPb !== '' ? parseInt(contadorPb, 10) : undefined;
+      const rawCor = contadorCor !== '' ? parseInt(contadorCor, 10) : undefined;
+      if ((rawPb !== undefined && (isNaN(rawPb) || rawPb < 0)) || (rawCor !== undefined && (isNaN(rawCor) || rawCor < 0))) {
+        showToast('Os contadores devem ser números inteiros maiores ou iguais a zero.', 'warning');
         setLoading(false);
         return;
       }
 
-      let resumoContadoresText = '';
-      if (pbVal !== undefined || corVal !== undefined) {
-        const linhasContadores = [];
-        if (pbVal !== undefined && !Number.isNaN(pbVal)) linhasContadores.push(`- P&B: ${pbVal.toLocaleString('pt-BR')} páginas`);
-        if (corVal !== undefined && !Number.isNaN(corVal)) linhasContadores.push(`- Color: ${corVal.toLocaleString('pt-BR')} páginas`);
-        if (linhasContadores.length > 0) {
-          resumoContadoresText = '\n--- MEDIDORES NO ATENDIMENTO ---\n' + linhasContadores.join('\n');
-        }
+      const rawContRet = swapData.contadorRetirada !== '' ? parseInt(swapData.contadorRetirada, 10) : rawPb;
+      const rawContInst = swapData.contadorInstalacao !== '' ? parseInt(swapData.contadorInstalacao, 10) : undefined;
+      if (
+        houveTrocaEquipamento &&
+        ((rawContRet !== undefined && (isNaN(rawContRet) || rawContRet < 0)) ||
+          (rawContInst !== undefined && (isNaN(rawContInst) || rawContInst < 0)))
+      ) {
+        showToast('Os contadores da troca de equipamento devem ser números maiores ou iguais a zero.', 'warning');
+        setLoading(false);
+        return;
       }
 
-      // Formata lista de peças no laudo técnico
+      const trocaPayload =
+        houveTrocaEquipamento && selectedSwapEquip
+          ? {
+              enabled: true,
+              equipamentoNovo: selectedSwapEquip,
+              equipamentoNovoNome: selectedSwapEquip.fullLabel,
+              destinoAntigo: swapData.destinoAntigo,
+              tipoTroca: swapData.tipoTroca,
+              contadorRetirada: rawContRet ?? 0,
+              contadorInstalacao: rawContInst ?? 0,
+              enderecoIp: swapData.enderecoIp.trim(),
+              setor: swapData.setor.trim()
+            }
+          : null;
+
+      const checklistPayload = {
+        checklist: checklistData.checklist,
+        observacoes: (checklistData.observacoes || '').trim(),
+        ...(tecnicoNome ? { tecnico_finalizacao_nome: tecnicoNome } : {}),
+        ...(trocaPayload
+          ? {
+              troca_equipamento: {
+                equipamento_novo_id: trocaPayload.equipamentoNovo.id,
+                equipamento_novo_nome: trocaPayload.equipamentoNovoNome,
+                destino_antigo: trocaPayload.destinoAntigo,
+                tipo_troca: trocaPayload.tipoTroca,
+                contador_retirada: trocaPayload.contadorRetirada,
+                contador_instalacao: trocaPayload.contadorInstalacao,
+                endereco_ip: trocaPayload.enderecoIp || null,
+                setor: trocaPayload.setor || null
+              }
+            }
+          : {})
+      };
+
+      const checklistSummaryText = formatChecklistForLaudo(checklistPayload);
+
       let resumoPecasText = '';
       if (pecasUtilizadas.length > 0) {
         resumoPecasText = '\n--- PEÇAS UTILIZADAS (ESTOQUE VOLANTE) ---\n' +
           pecasUtilizadas.map(p => `- ${p.qtdUtilizada}x ${p.nome} [${p.codigo}]`).join('\n');
       }
 
-      // Sanitiza o laudo para evitar injeção de delimitadores de assinatura
+      let resumoTrocaText = '';
+      if (trocaPayload) {
+        const tipoLabel = trocaPayload.tipoTroca === 'provisoria' ? 'Provisória (Backup)' : 'Definitiva';
+        const linhasTroca = [
+          `Tipo: ${tipoLabel}`,
+          `Retirado: ${printerInfo.fullPrinterName || 'Equipamento da OS'}${printerInfo.numSerie ? ` (Série ${printerInfo.numSerie})` : ''} -> ${trocaPayload.destinoAntigo} (Cont.: ${trocaPayload.contadorRetirada})`,
+          `Instalado: ${trocaPayload.equipamentoNovoNome} (Cont. inicial: ${trocaPayload.contadorInstalacao})`
+        ];
+        if (trocaPayload.setor) linhasTroca.push(`Setor: ${trocaPayload.setor}`);
+        if (trocaPayload.enderecoIp) linhasTroca.push(`IP: ${trocaPayload.enderecoIp}`);
+        resumoTrocaText = `\n--- TROCA DE EQUIPAMENTO ---\n${linhasTroca.join('\n')}`;
+      }
+
+      const pbVal = rawPb;
+      const corVal = rawCor;
+      const contadoresParts = [];
+      if (pbVal !== undefined) contadoresParts.push(`P&B: ${pbVal}`);
+      if (corVal !== undefined) contadoresParts.push(`Color: ${corVal}`);
+      const resumoContadoresText = contadoresParts.length > 0
+        ? `\n--- CONTADORES ---\n${contadoresParts.join(' | ')}`
+        : '';
+
       const laudoSanitizado = laudo.trim()
         .replace(/---ASSINATURA---/g, '[ASSINATURA]')
-        .replace(/\[Assinatura Digital\]:/g, '[Assinatura Digital]');
+        .replace(/\[Assinatura Digital\]:/g, '[Assinatura Digital]')
+        .replace(/---\s*(PEÇAS UTILIZADAS(?:\s*\([^)]*\))?|CONTADORES|CHECKLIST TÉCNICO|TROCA DE EQUIPAMENTO)\s*---/gi, '[$1]');
 
-      const laudoCompleto = `${laudoSanitizado}${resumoChecklistText}${resumoAlertaPreventivoText}${resumoContadoresText}${resumoPecasText}\n---ASSINATURA---\n${signatureBase64}`;
+      const laudoCompleto = `${laudoSanitizado}${resumoTrocaText}${resumoPecasText}${resumoContadoresText}\n${checklistSummaryText}\n---ASSINATURA---\n${signatureBase64}`;
 
-      if (textoAlertaCurto) {
-        const eqId = os.equipamentos_id ?? equip?.id_equipamentos;
-        salvarAlertaPreventivoLocal(eqId, numSerie, textoAlertaCurto);
-      }
-
-      const preventivaInfo = temAlertaPreventivo && gerarOsPreventiva && pecaFimVida.trim()
-        ? {
-            osOriginal: os,
-            pecaAlerta: `${pecaFimVida.trim()} (${fullPrinterName})`,
-            detalheAlerta: obsFimVida.trim() || 'Vai durar apenas mais algumas impressões — levar peça no carro.'
-          }
-        : null;
-
-      // 1º conclui a OS (e cria/reabre a preventiva se marcado); só depois dá baixa no estoque
-      await onSubmit({
-        status_chamado: 'concluido',
-        laudo_tecnico: laudoCompleto,
-        contador_pb_atendimento: pbVal !== undefined && !Number.isNaN(pbVal) ? pbVal : undefined,
-        contador_cor_atendimento: corVal !== undefined && !Number.isNaN(corVal) ? corVal : undefined,
-        preventivaInfo
-      });
-
-      if (pecasUtilizadas.length > 0) {
-        try {
-          const clienteNome = os.parceiro?.nome_principal || os.solicitante_nome || 'Cliente';
-          await darBaixaPecasOS(os.numero_os, clienteNome, pecasUtilizadas);
-        } catch (err) {
-          showToast(`OS concluída, mas houve erro ao baixar o estoque: ${err.message || err}`, 'warning');
-        }
-      }
+      await onSubmit(
+        {
+          status_chamado: 'concluido',
+          laudo_tecnico: laudoCompleto,
+          checklist_atendimento: checklistPayload,
+          contador_pb_atendimento: pbVal,
+          contador_cor_atendimento: corVal
+        },
+        pecasUtilizadas,
+        {
+          enabled: enviarWhatsapp,
+          telefone: whatsappPhone.trim(),
+          laudoPrincipal: laudoSanitizado,
+          contadorPb: pbVal,
+          contadorCor: corVal,
+          checklistData: checklistPayload,
+          trocaEquipamento: trocaPayload,
+          hasSignature: true,
+          cachedTemplateContent: whatsappTemplateContent
+        },
+        trocaPayload
+      );
     } catch (err) {
       showToast(err.message || 'Erro ao finalizar chamado.', 'error');
     } finally {
@@ -368,221 +561,20 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
         <div className="modal-title-row">
           <h3 className="modal-title">
             <i className="fa-solid fa-signature" style={{ color: '#60a5fa', marginRight: '8px' }}></i>
-            Finalizar Ordem de Serviço
+            Finalizar Ordem de Serviço {os?.numero_os ? `#${os.numero_os}` : ''}
           </h3>
-          <button className="modal-close-icon" onClick={onClose} disabled={loading}>&times;</button>
+          <button type="button" className="modal-close-icon" onClick={onClose} disabled={loading}>&times;</button>
         </div>
 
-        <form onSubmit={handleSubmit}>
-          {/* Checklist Obrigatório de Procedimentos do Técnico */}
-          <div
-            className="form-group-field"
-            style={{
-              background: checklistCompleto ? 'rgba(16, 185, 129, 0.06)' : 'rgba(255, 255, 255, 0.03)',
-              padding: '12px',
-              borderRadius: '12px',
-              border: `1px solid ${checklistCompleto ? 'rgba(16, 185, 129, 0.3)' : 'rgba(255, 255, 255, 0.08)'}`,
-              transition: 'all 0.2s ease'
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', gap: '8px', flexWrap: 'wrap' }}>
-              <label className="form-label-styled" style={{ display: 'flex', alignItems: 'center', gap: '6px', margin: 0 }}>
-                <i className="fa-solid fa-list-check" style={{ color: checklistCompleto ? '#34d399' : '#38bdf8' }}></i>
-                Checklist de Procedimentos *
-              </label>
-
-              <span
-                style={{
-                  fontSize: '0.72rem',
-                  fontWeight: 700,
-                  padding: '2px 9px',
-                  borderRadius: '12px',
-                  background: checklistCompleto ? 'rgba(16, 185, 129, 0.2)' : 'rgba(245, 158, 11, 0.18)',
-                  color: checklistCompleto ? '#34d399' : '#fbbf24',
-                  border: `1px solid ${checklistCompleto ? 'rgba(16, 185, 129, 0.35)' : 'rgba(245, 158, 11, 0.35)'}`
-                }}
-              >
-                {checklistCompleto ? '✅ Completo' : `${concluidosChecklist}/${totalChecklist} etapas`}
-              </span>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {CHECKLIST_ETAPAS.map((etapa, idx) => {
-                const checked = !!checklist[etapa.id];
-                return (
-                  <div
-                    key={etapa.id}
-                    onClick={() => toggleChecklistItem(etapa.id)}
-                    role="checkbox"
-                    aria-checked={checked}
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === ' ' || e.key === 'Enter') {
-                        e.preventDefault();
-                        toggleChecklistItem(etapa.id);
-                      }
-                    }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '10px',
-                      padding: '10px 12px',
-                      borderRadius: '10px',
-                      cursor: 'pointer',
-                      userSelect: 'none',
-                      background: checked ? 'rgba(16, 185, 129, 0.14)' : 'rgba(7, 9, 14, 0.65)',
-                      border: `1px solid ${checked ? 'rgba(16, 185, 129, 0.4)' : 'rgba(255, 255, 255, 0.08)'}`,
-                      transition: 'all 0.15s ease'
-                    }}
-                  >
-                    <i
-                      className={checked ? 'fa-solid fa-square-check' : 'fa-regular fa-square'}
-                      style={{
-                        fontSize: '1.15rem',
-                        color: checked ? '#34d399' : '#64748b',
-                        flexShrink: 0
-                      }}
-                    ></i>
-                    <span
-                      style={{
-                        fontSize: '0.82rem',
-                        lineHeight: 1.35,
-                        color: checked ? '#f8fafc' : '#cbd5e1',
-                        fontWeight: checked ? 600 : 400
-                      }}
-                    >
-                      <strong style={{ color: checked ? '#34d399' : '#38bdf8', marginRight: '4px' }}>
-                        {idx + 1}.
-                      </strong>
-                      {etapa.label}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Alerta Preventivo: Peça no Fim da Vida Útil (Vai durar poucas impressões) */}
-          <div
-            className="form-group-field"
-            style={{
-              background: temAlertaPreventivo ? 'rgba(245, 158, 11, 0.1)' : 'rgba(255, 255, 255, 0.03)',
-              padding: '12px',
-              borderRadius: '12px',
-              border: `1px solid ${temAlertaPreventivo ? 'rgba(245, 158, 11, 0.45)' : 'rgba(255, 255, 255, 0.08)'}`,
-              transition: 'all 0.2s ease'
-            }}
-          >
-            <div
-              onClick={() => setTemAlertaPreventivo(!temAlertaPreventivo)}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '8px',
-                cursor: 'pointer',
-                userSelect: 'none'
-              }}
-            >
-              <span style={{ fontSize: '0.82rem', fontWeight: 700, color: temAlertaPreventivo ? '#fbbf24' : '#cbd5e1', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <i className="fa-solid fa-triangle-exclamation" style={{ color: '#f59e0b' }}></i>
-                Constatou peça gasta (vai durar só mais algumas impressões)?
-              </span>
-              <span
-                style={{
-                  fontSize: '0.72rem',
-                  fontWeight: 700,
-                  padding: '3px 10px',
-                  borderRadius: '12px',
-                  background: temAlertaPreventivo ? '#f59e0b' : 'rgba(255, 255, 255, 0.08)',
-                  color: temAlertaPreventivo ? '#0f172a' : '#94a3b8'
-                }}
-              >
-                {temAlertaPreventivo ? 'SIM (Ativo)' : 'NÃO'}
-              </span>
-            </div>
-
-            {temAlertaPreventivo && (
-              <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px dashed rgba(245, 158, 11, 0.3)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <div>
-                  <label className="form-label-styled" style={{ fontSize: '0.74rem', color: '#fcd34d' }}>
-                    Qual peça está no limite da vida útil? *
-                  </label>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
-                    {PECAS_DESGASTE_COMUNS.map(itemNome => {
-                      const selecionado = pecaFimVida === itemNome;
-                      return (
-                        <button
-                          key={itemNome}
-                          type="button"
-                          onClick={() => setPecaFimVida(itemNome)}
-                          style={{
-                            padding: '5px 10px',
-                            borderRadius: '14px',
-                            fontSize: '0.74rem',
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                            border: selecionado ? '1px solid #fbbf24' : '1px solid rgba(255, 255, 255, 0.14)',
-                            background: selecionado ? 'rgba(245, 158, 11, 0.28)' : 'rgba(15, 23, 42, 0.7)',
-                            color: selecionado ? '#fef08a' : '#cbd5e1'
-                          }}
-                        >
-                          {selecionado ? '⚠️ ' : ''}{itemNome}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <input
-                    type="text"
-                    className="input-styled"
-                    style={{ fontSize: '0.82rem' }}
-                    placeholder="Ou digite a peça (ex: Fusor Brother HL-L5102DW)..."
-                    value={pecaFimVida}
-                    onChange={(e) => setPecaFimVida(e.target.value)}
-                  />
-                </div>
-
-                <div>
-                  <label className="form-label-styled" style={{ fontSize: '0.74rem', color: '#fcd34d' }}>
-                    Estimativa / Aviso para o Próximo Atendimento
-                  </label>
-                  <input
-                    type="text"
-                    className="input-styled"
-                    style={{ fontSize: '0.82rem' }}
-                    placeholder="Ex: Vai durar só mais ~1.000 impressões. Levar fusor na próxima visita!"
-                    value={obsFimVida}
-                    onChange={(e) => setObsFimVida(e.target.value)}
-                  />
-                </div>
-
-                <div
-                  onClick={() => setGerarOsPreventiva(!gerarOsPreventiva)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    padding: '8px 10px',
-                    borderRadius: '8px',
-                    background: 'rgba(7, 9, 14, 0.6)',
-                    border: '1px solid rgba(245, 158, 11, 0.3)',
-                    cursor: 'pointer',
-                    userSelect: 'none',
-                    fontSize: '0.78rem',
-                    color: '#fef3c7'
-                  }}
-                >
-                  <i
-                    className={gerarOsPreventiva ? 'fa-solid fa-square-check' : 'fa-regular fa-square'}
-                    style={{ color: gerarOsPreventiva ? '#fbbf24' : '#64748b', fontSize: '1.05rem' }}
-                  ></i>
-                  <span>
-                    <strong>Abrir automaticamente uma OS Preventiva</strong> no sistema para lembrar de levar esta peça na próxima visita
-                  </span>
-                </div>
-              </div>
-            )}
-          </div>
+        <form onSubmit={handleSubmit} noValidate>
+          <OsChecklistSection
+            checklistData={checklistData}
+            expandedCategories={expandedCategories}
+            onToggleCategory={handleToggleCategory}
+            onSetItemStatus={handleSetItemStatus}
+            onMarkCategoryOk={handleMarkCategoryOk}
+            onChangeObservacoes={handleChangeChecklistObs}
+          />
 
           <div className="form-group-field">
             <label className="form-label-styled">Laudo Técnico / Solução Aplicada *</label>
@@ -596,37 +588,45 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
             ></textarea>
           </div>
 
-          {/* Seção de Peças & Consumíveis do Estoque Volante (Restrito à Marca/Modelo da OS) */}
+          {/* Seção de Peças & Suprimentos Separados por Modelo da Impressora */}
           <div className="form-group-field" style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '12px', borderRadius: '12px', border: '1px solid rgba(255, 255, 255, 0.06)' }}>
-            <label className="form-label-styled" style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
-              <i className="fa-solid fa-briefcase" style={{ color: '#00a2e8' }}></i>
-              Peças e Insumos Compatíveis ({fullPrinterName})
-            </label>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+              <label className="form-label-styled" style={{ display: 'flex', alignItems: 'center', gap: '6px', margin: 0 }}>
+                <i className="fa-solid fa-briefcase" style={{ color: '#00a2e8' }}></i>
+                Suprimentos / Peças Utilizadas
+              </label>
 
-            {/* Banner informativo do Modelo da Impressora vinculada à OS */}
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '8px',
-              flexWrap: 'wrap',
-              background: 'rgba(56, 189, 248, 0.08)',
-              border: '1px solid rgba(56, 189, 248, 0.2)',
-              padding: '6px 10px',
-              borderRadius: '8px',
-              marginBottom: '10px',
-              fontSize: '0.76rem'
-            }}>
-              <span style={{ color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <i className="fa-solid fa-print" style={{ color: '#38bdf8' }}></i>
-                Equipamento: <strong style={{ color: '#f8fafc' }}>{fullPrinterName}</strong>
-              </span>
-              <span style={{ color: pecasCompativeis.length > 0 ? '#34d399' : '#f87171', fontWeight: 600, fontSize: '0.72rem' }}>
-                {pecasCompativeis.length > 0
-                  ? `✅ ${pecasCompativeis.length} peça(s) compatível(is)`
-                  : '⚠️ Nenhuma peça para este modelo na maleta'}
-              </span>
+              {hasExactMatches && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAllModels(prev => !prev);
+                    setSelectedPecaId('');
+                  }}
+                  style={{
+                    background: showingOnlyCompatible ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.14)',
+                    border: `1px solid ${showingOnlyCompatible ? 'rgba(16, 185, 129, 0.4)' : 'rgba(56, 189, 248, 0.35)'}`,
+                    color: showingOnlyCompatible ? '#34d399' : '#38bdf8',
+                    padding: '3px 9px',
+                    borderRadius: '10px',
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  {showingOnlyCompatible
+                    ? `Somente ${printerInfo.fullPrinterName} (${compatibleItems.length}) • Ver todos`
+                    : `Filtrar p/ ${printerInfo.fullPrinterName} (${compatibleItems.length})`}
+                </button>
+              )}
             </div>
+
+            {printerInfo.fullPrinterName && (
+              <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginBottom: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <i className="fa-solid fa-print" style={{ color: '#38bdf8' }}></i>
+                <span>Equipamento da OS: <strong style={{ color: '#e2e8f0' }}>{printerInfo.fullPrinterName}</strong></span>
+              </div>
+            )}
 
             <div style={{ display: 'flex', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' }}>
               <select
@@ -634,17 +634,41 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
                 style={{ flex: '3 1 180px', fontSize: '0.8rem' }}
                 value={selectedPecaId}
                 onChange={(e) => setSelectedPecaId(e.target.value)}
-                disabled={pecasCompativeis.length === 0}
               >
                 <option value="">
-                  {pecasCompativeis.length > 0
-                    ? `-- Selecionar peça para ${fullPrinterName || detectedBrand} --`
-                    : `-- Sem peças para ${fullPrinterName || detectedBrand} no estoque --`}
+                  {showingOnlyCompatible
+                    ? `-- Selecionar suprimento compatível (${compatibleItems.length}) --`
+                    : '-- Selecionar suprimento por modelo --'}
                 </option>
-                {pecasCompativeis.map(p => (
-                  <option key={p.id} value={p.id}>
-                    {p.nome} [{p.compatibilidade}] (Disp: {p.quantidade} {p.unidade})
-                  </option>
+
+                {compatibleItems.length > 0 && (
+                  <optgroup label={`★ Compatíveis com ${printerInfo.fullPrinterName}`}>
+                    {compatibleItems.map(p => (
+                      <option key={p.id} value={String(p.id)}>
+                        {p.nome} [{p.codigo}] (Disp: {p.quantidade} {p.unidade})
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+
+                {!showingOnlyCompatible && sameBrandGroups.map(group => (
+                  <optgroup key={group.key} label={`${group.label} (mesma marca)`}>
+                    {group.items.map(p => (
+                      <option key={p.id} value={String(p.id)}>
+                        {p.nome} [{p.codigo}] (Disp: {p.quantidade} {p.unidade})
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+
+                {!showingOnlyCompatible && otherGroups.map(group => (
+                  <optgroup key={group.key} label={group.label}>
+                    {group.items.map(p => (
+                      <option key={p.id} value={String(p.id)}>
+                        {p.nome} [{p.codigo}] (Disp: {p.quantidade} {p.unidade})
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
 
@@ -703,31 +727,38 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
             )}
           </div>
 
+          <EquipmentSwapSection
+            enabled={houveTrocaEquipamento}
+            onToggleEnabled={handleToggleTroca}
+            printerInfo={printerInfo}
+            availableEquipments={availableEquipments}
+            loadingEquipments={loadingEquipments}
+            swapData={swapData}
+            onChangeSwapData={setSwapData}
+            disabled={loading}
+          />
+
           <div className="form-row-responsive">
             <div className="form-group-field">
               <label className="form-label-styled">Contador P&B Atual</label>
               <input
                 type="number"
-                inputMode="numeric"
-                min="0"
-                step="1"
                 className="input-styled"
                 placeholder="Ex: 15420"
                 value={contadorPb}
                 onChange={(e) => setContadorPb(e.target.value)}
+                min="0"
               />
             </div>
             <div className="form-group-field">
               <label className="form-label-styled">Contador Color Atual</label>
               <input
                 type="number"
-                inputMode="numeric"
-                min="0"
-                step="1"
                 className="input-styled"
                 placeholder="Ex: 3200"
                 value={contadorCor}
                 onChange={(e) => setContadorCor(e.target.value)}
+                min="0"
               />
             </div>
           </div>
@@ -741,7 +772,6 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
               <canvas
                 ref={canvasRef}
                 className="signature-canvas-element"
-                style={{ touchAction: 'none' }}
                 onTouchStart={handleStart}
                 onTouchMove={handleMove}
                 onTouchEnd={handleEnd}
@@ -762,6 +792,117 @@ export function SignatureModal({ os, onClose, onSubmit, showToast }) {
               </button>
               <span style={{ fontSize: '0.75rem', color: '#94a3b8', alignSelf: 'center' }}>Desenhe com o dedo acima</span>
             </div>
+          </div>
+
+          {/* Comprovante Automático no WhatsApp */}
+          <div
+            className="form-group-field"
+            style={{
+              background: enviarWhatsapp ? 'rgba(34, 197, 94, 0.08)' : 'rgba(255, 255, 255, 0.03)',
+              border: `1px solid ${enviarWhatsapp ? 'rgba(34, 197, 94, 0.32)' : 'rgba(255, 255, 255, 0.08)'}`,
+              borderRadius: '12px',
+              padding: '12px',
+              marginTop: '14px',
+              transition: 'all 0.2s ease'
+            }}
+          >
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '10px',
+                cursor: 'pointer',
+                userSelect: 'none'
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={enviarWhatsapp}
+                onChange={(e) => setEnviarWhatsapp(e.target.checked)}
+                style={{
+                  width: '18px',
+                  height: '18px',
+                  marginTop: '2px',
+                  accentColor: '#22c55e',
+                  cursor: 'pointer',
+                  flexShrink: 0
+                }}
+              />
+              <div style={{ flex: 1 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.86rem', fontWeight: 700, color: '#f8fafc' }}>
+                  <i className="fa-brands fa-whatsapp" style={{ color: '#25d366', fontSize: '1rem' }}></i>
+                  Enviar resumo da OS no WhatsApp do cliente
+                </div>
+                <div style={{ fontSize: '0.73rem', color: '#94a3b8', marginTop: '3px', lineHeight: 1.35 }}>
+                  Usa o template oficial <strong style={{ color: '#cbd5e1' }}>os_status</strong> (Concluído) com laudo, peças, contadores e confirmação da assinatura.
+                </div>
+              </div>
+            </label>
+
+            {enviarWhatsapp && (
+              <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed rgba(34, 197, 94, 0.25)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <div style={{ flex: '1 1 180px' }}>
+                    <label className="form-label-styled" style={{ fontSize: '0.7rem', marginBottom: '4px' }}>
+                      WhatsApp do Destinatário {initialWhatsappTarget.contatoNome ? `(${initialWhatsappTarget.contatoNome})` : ''}
+                    </label>
+                    <input
+                      type="tel"
+                      className="input-styled"
+                      style={{ fontSize: '0.82rem', padding: '8px 10px' }}
+                      placeholder="Ex: (13) 99728-8661"
+                      value={whatsappPhone}
+                      onChange={(e) => setWhatsappPhone(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowWhatsappPreview(prev => !prev)}
+                    style={{
+                      alignSelf: 'flex-end',
+                      background: 'rgba(34, 197, 94, 0.14)',
+                      border: '1px solid rgba(34, 197, 94, 0.35)',
+                      color: '#4ade80',
+                      padding: '8px 11px',
+                      borderRadius: '10px',
+                      fontSize: '0.74rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      whiteSpace: 'nowrap'
+                    }}
+                  >
+                    <i className={`fa-solid ${showWhatsappPreview ? 'fa-eye-slash' : 'fa-eye'}`} style={{ marginRight: '5px' }}></i>
+                    {showWhatsappPreview ? 'Ocultar prévia' : 'Ver prévia'}
+                  </button>
+                </div>
+
+                {sanitizePhoneDigits(whatsappPhone).length < 8 && (
+                  <div style={{ fontSize: '0.73rem', color: '#fbbf24', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <i className="fa-solid fa-triangle-exclamation"></i>
+                    Nenhum telefone válido encontrado no cadastro. Informe o WhatsApp acima ou desmarque a opção.
+                  </div>
+                )}
+
+                {showWhatsappPreview && (
+                  <div
+                    style={{
+                      background: 'rgba(7, 11, 18, 0.72)',
+                      border: '1px solid rgba(255, 255, 255, 0.08)',
+                      borderRadius: '10px',
+                      padding: '10px 12px',
+                      fontSize: '0.76rem',
+                      color: '#e2e8f0',
+                      whiteSpace: 'pre-wrap',
+                      lineHeight: 1.45,
+                      maxHeight: '170px',
+                      overflowY: 'auto'
+                    }}
+                  >
+                    {whatsappPreviewMessage}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div style={{ display: 'flex', gap: '10px', marginTop: '20px' }}>

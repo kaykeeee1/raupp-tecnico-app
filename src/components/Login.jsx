@@ -1,11 +1,10 @@
 import React, { useState } from 'react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../hooks/useAuth';
 
 export function Login({ showToast }) {
   const { login, signUp } = useAuth();
   const [isRegistering, setIsRegistering] = useState(false);
   const [usuario, setUsuario] = useState('');
-  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -15,15 +14,17 @@ export function Login({ showToast }) {
     e.preventDefault();
     setAuthError('');
 
-    if ((!usuario.trim() && !email.trim()) || !password.trim()) {
-      if (showToast) showToast('Preencha usuário/e-mail e senha.', 'warning');
+    if (!usuario.trim() || !password.trim()) {
+      const msg = 'Preencha usuário/e-mail e senha.';
+      setAuthError(msg);
+      if (showToast) showToast(msg, 'warning');
       return;
     }
 
     try {
       setLoading(true);
       if (isRegistering) {
-        const res = await signUp(usuario.trim(), password.trim(), email.trim());
+        const res = await signUp(usuario.trim(), password.trim());
         if (res.isNew) {
           if (showToast) showToast(`Conta criada com sucesso! Bem-vindo, ${res.user.nome}!`, 'success');
         } else {
@@ -124,15 +125,15 @@ export function Login({ showToast }) {
                 role="alert"
                 style={{
                   background: 'rgba(239, 68, 68, 0.14)',
-                  border: '1px solid rgba(248, 113, 113, 0.4)',
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
                   color: '#fca5a5',
                   padding: '10px 12px',
                   borderRadius: '10px',
                   fontSize: '0.82rem',
+                  lineHeight: 1.4,
                   display: 'flex',
                   alignItems: 'center',
-                  gap: '8px',
-                  lineHeight: 1.35
+                  gap: '8px'
                 }}
               >
                 <i className="fa-solid fa-circle-exclamation" style={{ color: '#f87171', flexShrink: 0 }}></i>
@@ -142,7 +143,7 @@ export function Login({ showToast }) {
 
             <div className="form-group-field">
               <label className="form-label-styled">
-                {isRegistering ? 'USUÁRIO (LOGIN CURTO)' : 'USUÁRIO OU E-MAIL'} <span style={{ color: 'var(--error)' }}>*</span>
+                USUÁRIO OU E-MAIL <span style={{ color: 'var(--prio-urgente)' }}>*</span>
               </label>
               <div style={{ position: 'relative' }}>
                 <i className="fa-solid fa-user" style={{
@@ -155,10 +156,10 @@ export function Login({ showToast }) {
                 }}></i>
                 <input
                   type="text"
-                  autoComplete="username"
                   className="input-styled"
                   style={{ paddingLeft: '44px' }}
-                  placeholder={isRegistering ? 'Ex: kayke ou carlos.silva' : 'Digite seu usuário ou seu e-mail'}
+                  placeholder="Seu usuário ou e-mail"
+                  autoComplete="username"
                   value={usuario}
                   onChange={(e) => {
                     setUsuario(e.target.value);
@@ -168,39 +169,9 @@ export function Login({ showToast }) {
               </div>
             </div>
 
-            {isRegistering && (
-              <div className="form-group-field">
-                <label className="form-label-styled">
-                  E-MAIL <span style={{ color: 'var(--text-secondary)', fontSize: '0.7rem', fontWeight: 400 }}>(OPCIONAL)</span>
-                </label>
-                <div style={{ position: 'relative' }}>
-                  <i className="fa-solid fa-envelope" style={{
-                    position: 'absolute',
-                    left: '16px',
-                    top: '50%',
-                    transform: 'translateY(-50%)',
-                    color: 'var(--text-secondary)',
-                    fontSize: '1rem'
-                  }}></i>
-                  <input
-                    type="email"
-                    autoComplete="email"
-                    className="input-styled"
-                    style={{ paddingLeft: '44px' }}
-                    placeholder="seuemail@dominio.com (ou deixe em branco)"
-                    value={email}
-                    onChange={(e) => {
-                      setEmail(e.target.value);
-                      if (authError) setAuthError('');
-                    }}
-                  />
-                </div>
-              </div>
-            )}
-
             <div className="form-group-field">
               <label className="form-label-styled">
-                SENHA <span style={{ color: 'var(--error)' }}>*</span>
+                SENHA <span style={{ color: 'var(--prio-urgente)' }}>*</span>
               </label>
               <div style={{ position: 'relative' }}>
                 <i className="fa-solid fa-lock" style={{
@@ -216,6 +187,7 @@ export function Login({ showToast }) {
                   className="input-styled"
                   style={{ paddingLeft: '44px', paddingRight: '44px' }}
                   placeholder={isRegistering ? 'Mínimo 6 caracteres' : '••••••••'}
+                  autoComplete={isRegistering ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => {
                     setPassword(e.target.value);
@@ -275,5 +247,3 @@ export function Login({ showToast }) {
     </div>
   );
 }
-
-

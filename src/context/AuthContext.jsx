@@ -1,8 +1,7 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { supabase, getToken, getUser, removeToken, ensureAuthSession } from '../services/supabase/client';
-import { apiLogin, apiSignUp, syncUserProfileCache } from '../services/supabase/authService';
-
-const AuthContext = createContext(null);
+import React, { useState, useEffect, useCallback } from 'react';
+import { AuthContext } from './authContextValue';
+import { supabase, formatAuthUser, clearLegacyAuthStorage } from '../services/supabase/client';
+import { apiLogin, apiSignUp, apiLogout } from '../services/supabase/authService';
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
@@ -10,33 +9,42 @@ export function AuthProvider({ children }) {
 
   useEffect(() => {
     let active = true;
-    (async () => {
-      const token = getToken();
-      const u = getUser();
-      if (token && u) {
-        const session = await ensureAuthSession();
-        if (!active) return;
-        if (session) {
-          setUser(u);
-          const synced = await syncUserProfileCache();
-          if (active && synced) setUser(synced);
-        } else {
-          removeToken();
-        }
-      }
-      if (active) setLoading(false);
-    })();
 
-    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_OUT' || (event === 'TOKEN_REFRESHED' && !session)) {
-        localStorage.removeItem('raupp_tech_token');
-        localStorage.removeItem('raupp_tech_user');
+    async function initSession() {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!active) return;
+
+        if (session?.user) {
+          setUser(formatAuthUser(session.user));
+        } else {
+          clearLegacyAuthStorage();
+          setUser(null);
+        }
+      } catch (err) {
+        console.warn('Erro ao restaurar sessão:', err);
+        if (active) setUser(null);
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+
+    initSession();
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!active) return;
+      if (session?.user) {
+        setUser(formatAuthUser(session.user));
+      } else {
+        clearLegacyAuthStorage();
         setUser(null);
       }
+      setLoading(false);
     });
+
     return () => {
       active = false;
-      sub?.subscription?.unsubscribe();
+      subscription.unsubscribe();
     };
   }, []);
 
@@ -46,16 +54,16 @@ export function AuthProvider({ children }) {
     return res;
   }, []);
 
-  const signUp = useCallback(async (usuario, password, email = '') => {
-    const res = await apiSignUp(usuario, password, email);
+  const signUp = useCallback(async (usuario, password) => {
+    const res = await apiSignUp(usuario, password);
     if (res.isNew) {
       setUser(res.user);
     }
     return res;
   }, []);
 
-  const logout = useCallback(() => {
-    removeToken();
+  const logout = useCallback(async () => {
+    await apiLogout();
     setUser(null);
   }, []);
 
@@ -64,13 +72,4 @@ export function AuthProvider({ children }) {
       {children}
     </AuthContext.Provider>
   );
-}
-
-// oxlint-disable-next-line react/only-export-components
-export function useAuth() {
-  const ctx = useContext(AuthContext);
-  if (!ctx) {
-    throw new Error('useAuth deve ser usado dentro de um AuthProvider');
-  }
-  return ctx;
 }

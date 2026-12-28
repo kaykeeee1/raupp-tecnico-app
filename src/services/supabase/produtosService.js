@@ -1,10 +1,11 @@
-import { supabase, ensureAuthSession } from './client';
-import { detectBrand } from '../../domain/equipamentos/brandDetector';
+import { supabase, ensureAuthSession, formatAuthUser } from './client';
 
-const STORAGE_KEY_ESTOQUE = 'raupp_tech_maleta_estoque';
-const STORAGE_KEY_HISTORICO = 'raupp_tech_maleta_historico';
-const STORAGE_KEY_SOLICITACOES = 'raupp_tech_maleta_solicitacoes';
-const STORAGE_KEY_MODELOS = 'raupp_tech_maleta_modelos';
+const isMissingTableError = (error) => {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return code === '42P01' || code === 'PGRST205' || msg.includes('does not exist') || msg.includes('could not find the table');
+};
 
 const produtoToPeca = (p) => ({
   id: p.id_produtos,
@@ -12,361 +13,463 @@ const produtoToPeca = (p) => ({
   nome: p.nome_produto,
   categoria: p.categoria || 'Peças',
   compatibilidade: p.marca_modelo_compativel || 'Multimarca',
-  quantidade: typeof p.qtd_estoque === 'number' ? p.qtd_estoque : parseInt(p.qtd_estoque) || 0,
-  qtdMinima: typeof p.qtd_estoque_minimo === 'number' ? p.qtd_estoque_minimo : parseInt(p.qtd_estoque_minimo) || 1,
+  quantidade: typeof p.qtd_estoque === 'number' ? p.qtd_estoque : parseInt(p.qtd_estoque, 10) || 0,
+  qtdMinima: typeof p.qtd_estoque_minimo === 'number' ? p.qtd_estoque_minimo : parseInt(p.qtd_estoque_minimo, 10) || 1,
   unidade: p.unidade_medida || 'unid',
+  precoUnitario: Number(p.preco_custo_efetivo ?? p.preco_custo ?? p.preco_venda ?? 0) || 0,
   cor: (p.categoria || '').toLowerCase().includes('insumo') || (p.categoria || '').toLowerCase().includes('toner') ? '#00a2e8' : '#a855f7'
 });
 
-const getEstoqueCache = () => {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_ESTOQUE);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-};
-
-const salvarEstoqueCache = (items) => {
-  try {
-    localStorage.setItem(STORAGE_KEY_ESTOQUE, JSON.stringify(items));
-  } catch (err) {
-    console.error('Erro ao atualizar cache local do estoque:', err);
-  }
+const getCurrentUserInfo = async () => {
+  const session = await ensureAuthSession();
+  const formatted = formatAuthUser(session?.user);
+  return {
+    id: session?.user?.id || null,
+    nome: formatted?.nome || 'Técnico'
+  };
 };
 
 export const getEstoqueVolante = async () => {
-  try {
-    await ensureAuthSession();
-    const { data, error } = await supabase
-      .from('produtos')
-      .select('*')
-      .order('nome_produto', { ascending: true });
+  await ensureAuthSession();
+  const { data, error } = await supabase
+    .from('produtos')
+    .select('*')
+    .order('nome_produto', { ascending: true });
 
-    if (!error && data && data.length > 0) {
-      const pecas = data.map(produtoToPeca);
-      salvarEstoqueCache(pecas);
-      return pecas;
-    }
-  } catch (err) {
-    console.warn('Falha ao comunicar com tabela produtos:', err);
+  if (error) {
+    throw new Error(error.message || 'Erro ao carregar produtos no Supabase.');
   }
 
-  return getEstoqueCache();
+  return (data || []).map(produtoToPeca);
 };
 
-/**
- * Busca os modelos de impressoras cadastrados no ERP (equipamentos_modelos + equipamentos_marcas + equipamentos)
- * para vincular peças diretamente aos modelos reais do parque de impressão.
- */
-export const getModelosImpressoras = async () => {
-  try {
-    await ensureAuthSession();
-    const [marcasRes, modelosRes, equipRes] = await Promise.all([
-      supabase.from('equipamentos_marcas').select('*'),
-      supabase.from('equipamentos_modelos').select('*'),
-      supabase.from('equipamentos').select('marca_id, modelo_id, marca, modelo, nome')
-    ]);
+export const registrarMovimentacaoKardex = async ({
+  produtoId,
+  tipoMovimentacao,
+  quantidade,
+  valorUnitario = 0,
+  observacao = '',
+  osChamadoId = null
+}) => {
+  await ensureAuthSession();
 
-    const marcasMap = {};
-    (marcasRes.data || []).forEach(m => {
-      if (m.id_marca) marcasMap[String(m.id_marca)] = (m.nome_marca || '').trim();
-    });
+  const payload = {
+    produto_id: produtoId,
+    tipo_movimentacao: tipoMovimentacao,
+    quantidade: Math.max(1, parseInt(quantidade, 10) || 1),
+    valor_unitario: Number(valorUnitario) || 0,
+    observacao: observacao || null,
+    os_chamado_id: osChamadoId || null
+  };
 
-    // Descobre vínculo marca_id <-> modelo_id a partir dos equipamentos cadastrados caso a tabela modelos não tenha marca_id
-    const modeloToMarcaMap = {};
-    (equipRes.data || []).forEach(eq => {
-      if (eq.modelo_id && eq.marca_id && marcasMap[String(eq.marca_id)]) {
-        modeloToMarcaMap[String(eq.modelo_id)] = marcasMap[String(eq.marca_id)];
-      }
-    });
+  const { data, error } = await supabase
+    .from('produtos_movimentacao')
+    .insert(payload)
+    .select()
+    .single();
 
-    const modelosMap = new Map();
-
-    (modelosRes.data || []).forEach(mod => {
-      const nomeModelo = (mod.nome_modelo || '').trim();
-      if (!nomeModelo) return;
-
-      const marcaId = mod.marca_id ?? mod.id_marca;
-      const nomeMarca =
-        (marcaId ? marcasMap[String(marcaId)] : '') ||
-        modeloToMarcaMap[String(mod.id_modelo)] ||
-        detectBrand(nomeModelo) ||
-        '';
-
-      const fullLabel =
-        nomeMarca && !nomeModelo.toLowerCase().includes(nomeMarca.toLowerCase())
-          ? `${nomeMarca} ${nomeModelo}`
-          : nomeModelo;
-
-      const key = fullLabel.toUpperCase();
-      if (!modelosMap.has(key)) {
-        modelosMap.set(key, {
-          id: mod.id_modelo || key,
-          marca: nomeMarca || 'Outros',
-          modelo: nomeModelo,
-          label: fullLabel
-        });
-      }
-    });
-
-    const list = Array.from(modelosMap.values()).sort((a, b) => a.label.localeCompare(b.label));
-    if (list.length > 0) {
-      try {
-        localStorage.setItem(STORAGE_KEY_MODELOS, JSON.stringify(list));
-      } catch {
-        // Ignora erro de storage
-      }
-      return list;
-    }
-  } catch (err) {
-    console.warn('Erro ao carregar modelos de impressoras:', err);
+  if (error) {
+    throw new Error(error.message || 'Erro ao registrar movimentação no Kardex (produtos_movimentacao).');
   }
 
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_MODELOS);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
+  return data;
 };
 
 export const getHistoricoMovimentacoes = async () => {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_HISTORICO);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-};
+  await ensureAuthSession();
 
-export const registrarHistorico = async (tipo, pecaNome, quantidade, detalhe) => {
-  const novoReg = {
-    id: 'h-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
-    data: new Date().toISOString(),
-    tipo,
-    pecaNome,
-    quantidade,
-    detalhe
-  };
+  const [movRes, prodRes] = await Promise.all([
+    supabase
+      .from('produtos_movimentacao')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(50),
+    supabase
+      .from('produtos')
+      .select('id_produtos, nome_produto, codigo_sku')
+  ]);
 
-  try {
-    const historico = await getHistoricoMovimentacoes();
-    historico.unshift(novoReg);
-    localStorage.setItem(STORAGE_KEY_HISTORICO, JSON.stringify(historico.slice(0, 50)));
-  } catch (err) {
-    console.error('Erro ao gravar histórico:', err);
+  if (movRes.error) {
+    throw new Error(movRes.error.message || 'Erro ao carregar movimentações do Kardex no Supabase.');
   }
 
-  return novoReg;
+  const produtosMap = {};
+  (prodRes.data || []).forEach((p) => {
+    if (p.id_produtos) {
+      produtosMap[String(p.id_produtos)] = p.nome_produto || p.codigo_sku || 'Produto';
+    }
+  });
+
+  return (movRes.data || []).map((row) => ({
+    id: row.id_movimentacao,
+    data: row.created_at,
+    tipo: row.tipo_movimentacao || 'Movimentação',
+    pecaNome: produtosMap[String(row.produto_id)] || 'Produto',
+    quantidade: row.quantidade,
+    detalhe: row.observacao || row.tipo_movimentacao || ''
+  }));
 };
 
-export const atualizarQuantidadePeca = async (pecaId, delta, motivo = 'Ajuste manual') => {
+export const atualizarQuantidadePeca = async (pecaId, delta, motivo = 'Ajuste manual via app') => {
+  const userInfo = await getCurrentUserInfo();
   const pecas = await getEstoqueVolante();
   const index = pecas.findIndex(p => String(p.id) === String(pecaId) || p.codigo === pecaId);
   if (index === -1) throw new Error('Peça/Produto não encontrado no estoque.');
 
   const peca = pecas[index];
-  const novaQtd = Math.max(0, (peca.quantidade || 0) + delta);
-  pecas[index] = { ...peca, quantidade: novaQtd };
+  const qtdAtual = peca.quantidade || 0;
+  const novaQtd = Math.max(0, qtdAtual + delta);
+  const qtdMov = Math.abs(novaQtd - qtdAtual);
 
-  salvarEstoqueCache(pecas);
+  if (qtdMov === 0) {
+    return peca;
+  }
 
-  const tipo = delta < 0 ? 'baixa_manual' : 'entrada_manual';
-  await registrarHistorico(tipo, peca.nome, Math.abs(delta), motivo);
-
-  try {
-    const isUuid = peca.id && !String(peca.id).startsWith('p-');
-    let query = supabase.from('produtos').update({
+  const { error } = await supabase
+    .from('produtos')
+    .update({
       qtd_estoque: novaQtd,
       updated_at: new Date().toISOString()
-    });
+    })
+    .eq('id_produtos', peca.id);
 
-    if (isUuid) {
-      query = query.eq('id_produtos', peca.id);
-    } else {
-      query = query.eq('codigo_sku', peca.codigo);
-    }
-
-    const { error } = await query;
-    if (error) throw error;
-  } catch (err) {
-    console.warn('Erro ao atualizar produto no Supabase:', err);
-    throw new Error('Não foi possível salvar o estoque no servidor: ' + (err.message || err));
+  if (error) {
+    throw new Error(error.message || 'Erro ao atualizar quantidade da peça no Supabase.');
   }
 
-  return pecas[index];
-};
+  const tipoMovimentacao = delta < 0
+    ? 'Ajuste de Inventário (-)'
+    : 'Devolução ao Estoque (+)';
 
-export const atualizarCompatibilidadePeca = async (pecaId, novaCompatibilidade) => {
-  const pecas = await getEstoqueVolante();
-  const index = pecas.findIndex(p => String(p.id) === String(pecaId) || p.codigo === pecaId);
-  if (index === -1) throw new Error('Peça/Produto não encontrado no estoque.');
+  await registrarMovimentacaoKardex({
+    produtoId: peca.id,
+    tipoMovimentacao,
+    quantidade: qtdMov,
+    valorUnitario: peca.precoUnitario,
+    observacao: `[App Técnico - ${userInfo.nome}] ${motivo}`
+  });
 
-  const compatFinal = (novaCompatibilidade || '').trim() || 'Multimarca';
-  const peca = pecas[index];
-  pecas[index] = { ...peca, compatibilidade: compatFinal };
-  salvarEstoqueCache(pecas);
-
-  try {
-    const isUuid = peca.id && !String(peca.id).startsWith('p-');
-    let query = supabase.from('produtos').update({
-      marca_modelo_compativel: compatFinal,
-      updated_at: new Date().toISOString()
-    });
-
-    if (isUuid) {
-      query = query.eq('id_produtos', peca.id);
-    } else {
-      query = query.eq('codigo_sku', peca.codigo);
-    }
-
-    const { error } = await query;
-    if (error) throw error;
-  } catch (err) {
-    console.warn('Erro ao atualizar compatibilidade no Supabase:', err);
-    throw new Error('Não foi possível salvar o vínculo de modelo no servidor: ' + (err.message || err));
-  }
-
-  return pecas[index];
+  return { ...peca, quantidade: novaQtd };
 };
 
 export const cadastrarNovaPeca = async (dadosPeca) => {
-  const pecas = await getEstoqueVolante();
-  const sku = dadosPeca.codigo?.trim().toUpperCase() || 'PEC-' + Math.floor(Math.random() * 8999 + 1000);
-  const qtd = parseInt(dadosPeca.quantidade) || 0;
-  const qtdMin = parseInt(dadosPeca.qtdMinima) || 1;
+  const userInfo = await getCurrentUserInfo();
+  const nomeLimpo = String(dadosPeca?.nome || '').trim();
+  if (!nomeLimpo) {
+    throw new Error('Informe o nome/descrição da peça.');
+  }
+  const sku = dadosPeca.codigo?.trim().toUpperCase() || `PEC-${Date.now().toString(36).slice(-4).toUpperCase()}${Math.floor(Math.random() * 90 + 10)}`;
+  const qtd = Math.max(0, parseInt(dadosPeca.quantidade, 10) || 0);
+  const qtdMin = Math.max(1, parseInt(dadosPeca.qtdMinima, 10) || 1);
 
-  const novaPecaLocal = {
-    id: 'p-' + Date.now(),
-    codigo: sku,
-    nome: dadosPeca.nome.trim(),
+  const payload = {
+    codigo_sku: sku,
+    nome_produto: nomeLimpo,
     categoria: dadosPeca.categoria || 'Peças',
-    compatibilidade: dadosPeca.compatibilidade?.trim() || 'Multimarca',
-    quantidade: qtd,
-    qtdMinima: qtdMin,
-    unidade: dadosPeca.unidade || 'UN',
-    cor: dadosPeca.categoria === 'Toner' ? '#00a2e8' : '#a855f7'
+    marca_modelo_compativel: dadosPeca.compatibilidade?.trim() || 'Multimarca',
+    qtd_estoque: qtd,
+    qtd_estoque_minimo: qtdMin,
+    unidade_medida: dadosPeca.unidade || 'UN',
+    status: 'Ativo'
   };
 
-  pecas.unshift(novaPecaLocal);
-  salvarEstoqueCache(pecas);
+  const { data, error } = await supabase
+    .from('produtos')
+    .insert(payload)
+    .select()
+    .single();
 
-  await registrarHistorico('entrada_manual', novaPecaLocal.nome, qtd, 'Cadastro de nova peça no estoque');
-
-  try {
-    const payload = {
-      codigo_sku: sku,
-      nome_produto: dadosPeca.nome.trim(),
-      categoria: dadosPeca.categoria || 'Peças',
-      marca_modelo_compativel: dadosPeca.compatibilidade?.trim() || 'Multimarca',
-      qtd_estoque: qtd,
-      qtd_estoque_minimo: qtdMin,
-      unidade_medida: dadosPeca.unidade || 'UN',
-      status: 'Ativo'
-    };
-
-    const { data, error } = await supabase
-      .from('produtos')
-      .insert(payload)
-      .select();
-
-    if (error) throw error;
-    if (data && data.length > 0) {
-      novaPecaLocal.id = data[0].id_produtos;
-      pecas[0].id = data[0].id_produtos;
-      salvarEstoqueCache(pecas);
-    }
-  } catch (err) {
-    console.warn('Erro ao cadastrar peça no Supabase:', err);
-    throw new Error('Não foi possível cadastrar a peça no servidor: ' + (err.message || err));
+  if (error) {
+    throw new Error(error.message || 'Erro ao cadastrar nova peça no Supabase.');
   }
 
-  return novaPecaLocal;
+  const novaPeca = produtoToPeca(data);
+
+  if (qtd > 0) {
+    await registrarMovimentacaoKardex({
+      produtoId: novaPeca.id,
+      tipoMovimentacao: 'Entrada (Inicial)',
+      quantidade: qtd,
+      valorUnitario: novaPeca.precoUnitario,
+      observacao: `[App Técnico - ${userInfo.nome}] Saldo inicial cadastrado na criação do produto`
+    });
+  }
+
+  return novaPeca;
 };
 
-export const darBaixaPecasOS = async (osNumero, clienteNome, pecasUtilizadas) => {
+export const darBaixaPecasOS = async (osId, osNumero, clienteNome, pecasUtilizadas) => {
   if (!pecasUtilizadas || pecasUtilizadas.length === 0) return;
 
+  const userInfo = await getCurrentUserInfo();
   const pecas = await getEstoqueVolante();
   const falhas = [];
 
   for (const pu of pecasUtilizadas) {
-    const idx = pecas.findIndex(item => String(item.id) === String(pu.id) || item.codigo === pu.codigo);
-    if (idx !== -1) {
-      const qtdUsada = parseInt(pu.qtdUtilizada) || 1;
-      const novaQtd = Math.max(0, pecas[idx].quantidade - qtdUsada);
-      pecas[idx].quantidade = novaQtd;
+    const idx = pecas.findIndex(item => String(item.id) === String(pu.id) || (pu.codigo && item.codigo === pu.codigo));
+    if (idx === -1) {
+      falhas.push(`${pu.nome || pu.codigo || 'Peça'}: não encontrada no estoque`);
+      continue;
+    }
 
-      await registrarHistorico(
-        'baixa_os',
-        pecas[idx].nome,
-        qtdUsada,
-        `Consumo na OS #${osNumero || 'S/N'} (${clienteNome || 'Cliente'})`
-      );
+    const peca = pecas[idx];
+    const qtdUsada = Math.max(1, parseInt(pu.qtdUtilizada, 10) || 1);
+    const qtdAtual = peca.quantidade || 0;
+    const novaQtd = Math.max(0, qtdAtual - qtdUsada);
+    const qtdEfetiva = Math.max(0, qtdAtual - novaQtd);
 
-      try {
-        const isUuid = pecas[idx].id && !String(pecas[idx].id).startsWith('p-');
-        let query = supabase.from('produtos').update({
-          qtd_estoque: novaQtd,
-          updated_at: new Date().toISOString()
-        });
+    if (qtdEfetiva === 0) {
+      falhas.push(`${peca.nome}: saldo insuficiente (0 em estoque)`);
+      continue;
+    }
 
-        if (isUuid) {
-          query = query.eq('id_produtos', pecas[idx].id);
-        } else {
-          query = query.eq('codigo_sku', pecas[idx].codigo);
-        }
+    const { error } = await supabase
+      .from('produtos')
+      .update({
+        qtd_estoque: novaQtd,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id_produtos', peca.id);
 
-        const { error } = await query;
-        if (error) throw error;
-      } catch (err) {
-        console.warn('Erro ao dar baixa em produto:', err);
-        falhas.push(pecas[idx].nome);
-      }
+    if (error) {
+      falhas.push(`${peca.nome}: ${error.message}`);
+      continue;
+    }
+
+    pecas[idx] = { ...peca, quantidade: novaQtd };
+
+    try {
+      await registrarMovimentacaoKardex({
+        produtoId: peca.id,
+        osChamadoId: osId || null,
+        tipoMovimentacao: 'Saída OS Técnico',
+        quantidade: qtdEfetiva,
+        valorUnitario: peca.precoUnitario,
+        observacao: `[App Técnico - ${userInfo.nome}] Consumo na OS #${osNumero || 'S/N'} (${clienteNome || 'Cliente'})`
+      });
+    } catch (kardexErr) {
+      falhas.push(`${peca.nome} (Kardex): ${kardexErr.message}`);
     }
   }
 
-  salvarEstoqueCache(pecas);
   if (falhas.length > 0) {
-    throw new Error('Falha ao baixar no servidor: ' + falhas.join(', '));
+    throw new Error(`OS concluída, mas houve falha na baixa/Kardex: ${falhas.join('; ')}`);
   }
+};
+
+const isEstornoOuEntradaMov = (tipo = '') => {
+  const norm = String(tipo)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return norm.includes('estorno') || norm.includes('devolu') || norm.includes('entrada') || norm.includes('(+)');
+};
+
+const isSaidaMov = (tipo = '') => {
+  const norm = String(tipo)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return norm.includes('saida') || norm.includes('consumo') || norm.includes('(-)');
+};
+
+export const getPecasBaixadasNaOS = async (osId) => {
+  if (!osId) return [];
+  await ensureAuthSession();
+
+  const { data: movs, error } = await supabase
+    .from('produtos_movimentacao')
+    .select('id_movimentacao, produto_id, tipo_movimentacao, quantidade, valor_unitario')
+    .eq('os_chamado_id', osId);
+
+  if (error) {
+    console.warn('Aviso ao consultar peças baixadas da OS:', error.message);
+    return [];
+  }
+
+  if (!Array.isArray(movs) || movs.length === 0) {
+    return [];
+  }
+
+  // Calcula saldo líquido baixado por produto (saídas menos estornos anteriores) para impedir estorno duplicado
+  const saldoPorProduto = {};
+  movs.forEach((m) => {
+    if (!m.produto_id) return;
+    const key = String(m.produto_id);
+    const qtd = Math.max(0, parseInt(m.quantidade, 10) || 0);
+    if (qtd === 0) return;
+
+    if (!saldoPorProduto[key]) {
+      saldoPorProduto[key] = {
+        produtoId: m.produto_id,
+        quantidade: 0,
+        valorUnitario: Number(m.valor_unitario) || 0
+      };
+    }
+
+    if (isEstornoOuEntradaMov(m.tipo_movimentacao)) {
+      saldoPorProduto[key].quantidade -= qtd;
+    } else if (isSaidaMov(m.tipo_movimentacao)) {
+      saldoPorProduto[key].quantidade += qtd;
+    }
+  });
+
+  const pendentes = Object.values(saldoPorProduto).filter((item) => item.quantidade > 0);
+  if (pendentes.length === 0) return [];
+
+  const produtoIds = pendentes.map((item) => item.produtoId);
+  const { data: prodRows } = await supabase
+    .from('produtos')
+    .select('id_produtos, nome_produto, codigo_sku, unidade_medida, qtd_estoque, preco_custo_efetivo, preco_custo, preco_venda')
+    .in('id_produtos', produtoIds);
+
+  const prodMap = {};
+  (prodRows || []).forEach((p) => {
+    if (p.id_produtos) prodMap[String(p.id_produtos)] = p;
+  });
+
+  return pendentes.map((item) => {
+    const prod = prodMap[String(item.produtoId)];
+    return {
+      produtoId: item.produtoId,
+      nome: prod?.nome_produto || 'Peça / Suprimento',
+      codigo: prod?.codigo_sku || String(item.produtoId).substring(0, 8).toUpperCase(),
+      unidade: prod?.unidade_medida || 'unid',
+      quantidade: item.quantidade,
+      precoUnitario:
+        Number(prod?.preco_custo_efetivo ?? prod?.preco_custo ?? prod?.preco_venda ?? item.valorUnitario ?? 0) || 0
+    };
+  });
+};
+
+export const estornarPecasOS = async (osId, osNumero, clienteNome) => {
+  if (!osId) return { estornadas: [], totalUnidades: 0 };
+
+  const userInfo = await getCurrentUserInfo();
+  const pecasReversiveis = await getPecasBaixadasNaOS(osId);
+  if (pecasReversiveis.length === 0) {
+    return { estornadas: [], totalUnidades: 0 };
+  }
+
+  const pecasEstoque = await getEstoqueVolante();
+  const estornadas = [];
+  const falhas = [];
+
+  for (const item of pecasReversiveis) {
+    const idx = pecasEstoque.findIndex((p) => String(p.id) === String(item.produtoId));
+    if (idx === -1) {
+      falhas.push(`${item.nome}: produto não encontrado no estoque`);
+      continue;
+    }
+
+    const peca = pecasEstoque[idx];
+    const qtdEstorno = Math.max(1, parseInt(item.quantidade, 10) || 1);
+    const novaQtd = (peca.quantidade || 0) + qtdEstorno;
+
+    const { error } = await supabase
+      .from('produtos')
+      .update({
+        qtd_estoque: novaQtd,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id_produtos', peca.id);
+
+    if (error) {
+      falhas.push(`${peca.nome}: ${error.message}`);
+      continue;
+    }
+
+    pecasEstoque[idx] = { ...peca, quantidade: novaQtd };
+
+    try {
+      await registrarMovimentacaoKardex({
+        produtoId: peca.id,
+        osChamadoId: osId,
+        tipoMovimentacao: 'Estorno Reabertura OS (+)',
+        quantidade: qtdEstorno,
+        valorUnitario: peca.precoUnitario || item.precoUnitario || 0,
+        observacao: `[App Técnico - ${userInfo.nome}] Estorno por reabertura da OS #${osNumero || 'S/N'} (${clienteNome || 'Cliente'})`
+      });
+    } catch (kardexErr) {
+      falhas.push(`${peca.nome} (Kardex): ${kardexErr.message}`);
+    }
+
+    estornadas.push({
+      produtoId: peca.id,
+      nome: peca.nome,
+      quantidade: qtdEstorno
+    });
+  }
+
+  if (falhas.length > 0) {
+    throw new Error(`OS reaberta, mas houve falha no estorno/Kardex: ${falhas.join('; ')}`);
+  }
+
+  const totalUnidades = estornadas.reduce((acc, item) => acc + item.quantidade, 0);
+  return { estornadas, totalUnidades };
 };
 
 export const getSolicitacoesReposicao = async () => {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_SOLICITACOES);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
+  await ensureAuthSession();
+  const { data, error } = await supabase
+    .from('maleta_solicitacoes_reposicao')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(50);
+
+  if (error) {
+    if (isMissingTableError(error)) {
+      console.warn('Tabela maleta_solicitacoes_reposicao ainda não criada no Supabase.');
+      return [];
+    }
+    throw new Error(error.message || 'Erro ao carregar solicitações de reposição no Supabase.');
   }
+
+  return (data || []).map((row) => ({
+    id: row.id,
+    data: row.created_at,
+    pecaId: row.produto_id,
+    pecaNome: row.peca_nome,
+    qtdSolicitada: row.qtd_solicitada,
+    observacao: row.observacao || '',
+    status: row.status || 'pendente'
+  }));
 };
 
 export const criarSolicitacaoReposicao = async (pecaId, pecaNome, qtdSolicitada, observacao = '') => {
-  const novaSol = {
-    id: 'sol-' + Date.now(),
-    data: new Date().toISOString(),
-    pecaId,
-    pecaNome,
-    qtdSolicitada: parseInt(qtdSolicitada) || 1,
-    observacao,
-    status: 'pendente'
-  };
+  const userInfo = await getCurrentUserInfo();
+  if (!userInfo.id) {
+    throw new Error('Sessão expirada. Faça login novamente para solicitar reposição.');
+  }
+  const qtd = Math.max(1, parseInt(qtdSolicitada, 10) || 1);
 
-  try {
-    const solicitacoes = await getSolicitacoesReposicao();
-    solicitacoes.unshift(novaSol);
-    localStorage.setItem(STORAGE_KEY_SOLICITACOES, JSON.stringify(solicitacoes));
-  } catch (err) {
-    console.error('Erro ao gravar solicitação local:', err);
+  const { data, error } = await supabase
+    .from('maleta_solicitacoes_reposicao')
+    .insert({
+      tecnico_id: userInfo.id,
+      produto_id: pecaId ? String(pecaId) : null,
+      peca_nome: pecaNome,
+      qtd_solicitada: qtd,
+      observacao: String(observacao || '').trim(),
+      status: 'pendente'
+    })
+    .select()
+    .single();
+
+  if (error) {
+    if (isMissingTableError(error)) {
+      throw new Error('Crie a tabela "maleta_solicitacoes_reposicao" no Supabase para registrar pedidos de reposição.');
+    }
+    throw new Error(error.message || 'Erro ao salvar solicitação de reposição no Supabase.');
   }
 
-  await registrarHistorico(
-    'solicitacao',
-    pecaNome,
-    novaSol.qtdSolicitada,
-    `Solicitação de reposição para almoxarifado ${observacao ? `("${observacao}")` : ''}`
-  );
-
-  return novaSol;
+  return {
+    id: data.id,
+    data: data.created_at,
+    pecaId: data.produto_id,
+    pecaNome: data.peca_nome,
+    qtdSolicitada: data.qtd_solicitada,
+    observacao: data.observacao || '',
+    status: data.status || 'pendente'
+  };
 };

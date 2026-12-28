@@ -1,7 +1,12 @@
 import React from 'react';
+import { normalizeCityKey } from '../domain/parceiros/cityExtractor';
 
-export function CityFilter({ selectedCity, onSelectCity, cities }) {
+export function CityFilter({ selectedCity, onSelectCity, cities, totalCount }) {
   if (!cities || cities.length === 0) return null;
+  const displayTotal = typeof totalCount === 'number'
+    ? totalCount
+    : cities.reduce((acc, c) => acc + c.count, 0);
+  const selectedKey = normalizeCityKey(selectedCity);
 
   return (
     <div
@@ -72,11 +77,11 @@ export function CityFilter({ selectedCity, onSelectCity, cities }) {
             transition: 'all 0.15s ease'
           }}
         >
-          Todas ({cities.reduce((acc, c) => acc + c.count, 0)})
+          Todas ({displayTotal})
         </button>
 
         {cities.map((item) => {
-          const isActive = selectedCity.toLowerCase() === item.name.toLowerCase();
+          const isActive = selectedKey !== '' && selectedKey === normalizeCityKey(item.name);
           return (
             <button
               key={item.name}

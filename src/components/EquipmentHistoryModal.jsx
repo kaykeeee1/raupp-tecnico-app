@@ -1,25 +1,37 @@
 import React, { useState, useEffect } from 'react';
 import { apiFetchHistoricoEquipamento } from '../services/supabase/chamadosService';
+import { parseClosedOsLaudo } from '../domain/chamados/laudoParser';
+import { matchesStatus, TAB_STATUS_CONCLUIDO, TAB_STATUS_EM_CURSO } from '../domain/chamados/statusRules';
+import { OsChecklistSummary } from './OsChecklistSummary';
 
 export function EquipmentHistoryModal({ equipamentoId, equipamentoLabel, numeroSerie, onClose }) {
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let active = true;
+
     async function loadHistory() {
       try {
         setLoading(true);
         const data = await apiFetchHistoricoEquipamento(equipamentoId);
-        setHistory(data);
+        if (active) {
+          setHistory(data);
+        }
       } catch (err) {
         console.error('Erro ao carregar histórico do equipamento:', err);
       } finally {
-        setLoading(false);
+        if (active) {
+          setLoading(false);
+        }
       }
     }
-    loadHistory();
-  }, [equipamentoId]);
 
+    loadHistory();
+    return () => {
+      active = false;
+    };
+  }, [equipamentoId]);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -45,8 +57,6 @@ export function EquipmentHistoryModal({ equipamentoId, equipamentoLabel, numeroS
           </button>
         </div>
 
-
-
         <div style={{ marginTop: '14px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
           {loading ? (
             <div style={{ textAlign: 'center', padding: '40px 20px', color: '#94a3b8' }}>
@@ -61,27 +71,24 @@ export function EquipmentHistoryModal({ equipamentoId, equipamentoLabel, numeroS
           ) : (
             history.map((osItem) => {
               const numOs = osItem.numero_os ? `OS #${osItem.numero_os}` : `OS #${String(osItem.id_os_chamados || '').substring(0, 8).toUpperCase()}`;
-              const dateStr = osItem.created_at ? new Date(osItem.created_at).toLocaleDateString('pt-BR') : 'Data não informada';
-              
-              let laudoTexto = osItem.laudo_tecnico || '';
-              let laudoAssinatura = null;
-              if (laudoTexto.includes('---ASSINATURA---')) {
-                const parts = laudoTexto.split('---ASSINATURA---');
-                laudoTexto = parts[0].trim();
-                laudoAssinatura = parts[1] ? parts[1].trim() : null;
-              } else if (laudoTexto.includes('[Assinatura Digital]:')) {
-                const parts = laudoTexto.split('[Assinatura Digital]:');
-                laudoTexto = parts[0].trim();
-                laudoAssinatura = parts[1] ? parts[1].trim() : null;
-              }
+              const rawDate = osItem.data_abertura || osItem.data_fechamento || osItem.updated_at || osItem.created_at;
+              const parsedDate = rawDate ? new Date(rawDate) : null;
+              const dateStr = parsedDate && !Number.isNaN(parsedDate.getTime())
+                ? parsedDate.toLocaleDateString('pt-BR')
+                : 'Data não informada';
 
-              const statusColor =
-                osItem.status_chamado === 'concluido' ? '#10b981' :
-                osItem.status_chamado === 'em_atendimento' ? '#f59e0b' : '#38bdf8';
+              const {
+                laudoPrincipal,
+                pecas,
+                contadores,
+                assinaturaSrc: validSignatureSrc
+              } = parseClosedOsLaudo(osItem.laudo_tecnico, osItem.medidor_atendimento);
 
-              const statusLabel =
-                osItem.status_chamado === 'concluido' ? 'Concluído' :
-                osItem.status_chamado === 'em_atendimento' ? 'Em Atendimento' : 'Aberto';
+              const isConcluido = matchesStatus(osItem.status_chamado, TAB_STATUS_CONCLUIDO);
+              const isEmCurso = matchesStatus(osItem.status_chamado, TAB_STATUS_EM_CURSO);
+
+              const statusColor = isConcluido ? '#10b981' : isEmCurso ? '#f59e0b' : '#38bdf8';
+              const statusLabel = isConcluido ? 'Concluído' : isEmCurso ? 'Em Atendimento' : 'Aberto';
 
               return (
                 <div
@@ -119,25 +126,51 @@ export function EquipmentHistoryModal({ equipamentoId, equipamentoLabel, numeroS
                   </div>
 
                   <div style={{ fontSize: '0.84rem', color: '#cbd5e1', marginBottom: '6px' }}>
-                    <strong style={{ color: '#60a5fa' }}>Problema:</strong> {osItem.descricao_problema}
+                    <strong style={{ color: '#60a5fa' }}>Problema:</strong> {osItem.descricao_problema || 'Não informado'}
                   </div>
 
-                  {laudoTexto && (
+                  {osItem.tecnico_nome && (
+                    <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <i className="fa-solid fa-user-gear" style={{ color: '#38bdf8' }}></i>
+                      <span>
+                        {isConcluido ? 'Finalizado por:' : 'Técnico:'}{' '}
+                        <strong style={{ color: '#f8fafc' }}>{osItem.tecnico_nome}</strong>
+                      </span>
+                    </div>
+                  )}
+
+                  {(laudoPrincipal || pecas.length > 0 || contadores || validSignatureSrc) && (
                     <div style={{ fontSize: '0.82rem', background: 'rgba(16, 185, 129, 0.08)', padding: '8px 10px', borderRadius: '8px', marginTop: '6px' }}>
                       <strong style={{ color: '#34d399', fontSize: '0.72rem', display: 'block', textTransform: 'uppercase', marginBottom: '3px' }}>
                         Laudo Técnico Anterior:
                       </strong>
-                      <span style={{ color: '#f1f5f9', whiteSpace: 'pre-wrap' }}>{laudoTexto}</span>
+                      {laudoPrincipal && (
+                        <span style={{ color: '#f1f5f9', whiteSpace: 'pre-wrap', display: 'block' }}>{laudoPrincipal}</span>
+                      )}
+                      {pecas.length > 0 && (
+                        <div style={{ fontSize: '0.76rem', color: '#cbd5e1', marginTop: '6px' }}>
+                          <strong style={{ color: '#38bdf8' }}>Peças:</strong> {pecas.join('; ')}
+                        </div>
+                      )}
+                      {contadores && (
+                        <div style={{ fontSize: '0.76rem', color: '#38bdf8', marginTop: '4px', fontWeight: 600 }}>
+                          {contadores}
+                        </div>
+                      )}
 
-                      {laudoAssinatura && (
+                      {validSignatureSrc && (
                         <div style={{ marginTop: '6px', paddingTop: '6px', borderTop: '1px dashed rgba(52, 211, 153, 0.3)' }}>
                           <span style={{ fontSize: '0.7rem', color: '#38bdf8', display: 'block', marginBottom: '4px' }}>Assinatura Coletada:</span>
                           <div style={{ background: '#ffffff', borderRadius: '4px', padding: '4px 8px', display: 'inline-block' }}>
-                            <img src={laudoAssinatura} alt="Assinatura" style={{ maxHeight: '45px', display: 'block' }} />
+                            <img src={validSignatureSrc} alt="Assinatura" style={{ maxHeight: '45px', display: 'block' }} />
                           </div>
                         </div>
                       )}
                     </div>
+                  )}
+
+                  {osItem.checklist_atendimento && (
+                    <OsChecklistSummary checklistData={osItem.checklist_atendimento} />
                   )}
                 </div>
               );
